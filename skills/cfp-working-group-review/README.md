@@ -4,11 +4,7 @@ Installing this skill in another Harness? Start with [INSTALL.md](INSTALL.md).
 
 This skill runs the weekly CFP working-group review inside TritonAI Harness. You do not need a terminal, Python, n8n, or any manual file conversion after the Monday CSV upload. Harness reads the Input folders, scores submissions, prepares the review pages, records decisions, creates approved Google Docs, and sends the Teams notices.
 
-The shared Drive folder is:
-
-<https://drive.google.com/drive/folders/1HAfbAmvKTD2mxyOKo9HBbOIGKApUmeFy>
-
-Within that folder, every working group has its own `Input` and `Output` subfolder. The five working groups are always handled separately.
+The shared CFP Drive folder already contains an `Input` and an `Output` subfolder, and each one holds a folder per working group. The five working groups are always handled separately.
 
 | Key | Working group | Input folder | Output folder |
 |---|---|---|---|

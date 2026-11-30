@@ -32,7 +32,7 @@ from cfp_review import (  # noqa: E402
     wg_dir,
 )
 from review_web import ReviewApplication, ReviewHub, ReviewHTTPServer, DecisionStore  # noqa: E402
-from workspace_defaults import load_effective_config  # noqa: E402
+from workspace_defaults import WORKSPACE_DEFAULTS, load_effective_config  # noqa: E402
 
 
 FIELDS = [
@@ -188,9 +188,15 @@ class WorkflowTest(unittest.TestCase):
 
     def test_builtin_workspace_requires_no_config_file(self) -> None:
         config = load_effective_config(self.home / "missing-config.json")
-        self.assertEqual(config["working_groups"]["wg1"]["input_folder_id"], "1i2lLFHejo0S-xiEU5xXIMlSgIpzI9AOK")
-        self.assertEqual(config["working_groups"]["wg5"]["output_folder_id"], "1mTBslHOsBOPN20Acw2N6NgkZ613n0b4R")
-        self.assertTrue(config["teams"]["review_chat_id"].startswith("19:a7d25a4c-30ac-4a2d-b8db-10c7fafea7ca_"))
+        self.assertEqual(
+            config["working_groups"]["wg1"]["input_folder_id"],
+            WORKSPACE_DEFAULTS["working_groups"]["wg1"]["input_folder_id"],
+        )
+        self.assertEqual(
+            config["working_groups"]["wg5"]["output_folder_id"],
+            WORKSPACE_DEFAULTS["working_groups"]["wg5"]["output_folder_id"],
+        )
+        self.assertTrue(config["teams"]["review_chat_id"].startswith("19:"))
         self.assertEqual(config["teams"]["operator_chat_id"], "48:notes")
 
     def test_manual_review_flags_are_added_for_email_and_role(self) -> None:

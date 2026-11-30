@@ -19,31 +19,24 @@ Drive reads are connector reads. CSV listing uses `googleworkspace_drive_search`
 
 ## Built-in Drive workspace
 
-The shared root is `1HAfbAmvKTD2mxyOKo9HBbOIGKApUmeFy`.
+| WG | Input folder | Output folder |
+|---|---|---|
+| WG1 | `Input/WG1. AI and Health` | `Output/WG1. AI and Health` |
+| WG2 | `Input/WG2. AI for Learning & Work` | `Output/WG2. AI for Learning & Work` |
+| WG3 | `Input/WG3. AI to Protect Humans & Humanity` | `Output/WG3. AI to Protect Humans & Humanity` |
+| WG4 | `Input/WG4. AI for Discovery & Innovation` | `Output/WG4. AI for Discovery & Innovation` |
+| WG5 | `Input/WG5. AI and the Public Good` | `Output/WG5. AI and the Public Good` |
 
-| Parent | ID |
-|---|---|
-| Input | `1nlV_QnSr_l4_ao2G0Q3WbBK8XKcFRqOT` |
-| Output | `1Ax9V_clwFUkIvRxnnRZlVfAu5o0ZGxBe` |
-
-| WG | Folder name | Input ID | Output ID |
-|---|---|---|---|
-| WG1 | `WG1. AI and Health` | `1i2lLFHejo0S-xiEU5xXIMlSgIpzI9AOK` | `1_m2EYMNKaX8aoZHkpzI30LCsGwZhOfFC` |
-| WG2 | `WG2. AI for Learning & Work` | `1f9x4dtHgz2PaZB7dbriFLRUOWAxz9ZRP` | `1QT0Ps7r0v-RwP0y8upudRGOdKH5OJSbn` |
-| WG3 | `WG3. AI to Protect Humans & Humanity` | `11iREEDe-MgbWTbtybPRegHWyqR2zpsuy` | `1xRTv3YMf3wrUX7zSq52NRCGAag6k1bpH` |
-| WG4 | `WG4. AI for Discovery & Innovation` | `1a6zsTrMkXq09NlWzbj6F55Vma7e470JN` | `1G6YruP-E3tq7pDieCt1svNcY4EwAzrZB` |
-| WG5 | `WG5. AI and the Public Good` | `149sg5UTX3hnTMX4Y-KhdKuFslYIK6Bxl` | `1mTBslHOsBOPN20Acw2N6NgkZ613n0b4R` |
-
-The IDs are embedded in the skill. Do not ask the operator to copy folder URLs, create a settings file, or enter a Drive ID.
+The folder IDs are embedded in the runtime. Do not ask the operator to copy folder URLs, create a settings file, or enter a Drive ID.
 
 ## Built-in Teams destinations
 
-| Person | Chat ID | Use |
+| Person | Destination | Use |
 |---|---|---|
-| Mila | `19:a7d25a4c-30ac-4a2d-b8db-10c7fafea7ca_abcc9400-2384-4b04-94f3-a369ec790684@unq.gbl.spaces` | Default review-link and package recipient. |
+| Mila | Her 1:1 chat, built in | Default review-link and package recipient. |
 | Zach | `48:notes` | Operator test notice from Zach's own Harness. |
 
-`48:notes` means the caller's own self-chat. It is Zach's self-chat only when the skill runs in Zach's Harness. Mila receives review and package notices through her explicit 1:1 chat ID above, never through `48:notes`.
+`48:notes` means the caller's own self-chat. It is Zach's self-chat only when the skill runs in Zach's Harness. Mila receives review and package notices through her built-in 1:1 destination, never through `48:notes`.
 
 ## Environment check behavior
 
