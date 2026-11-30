@@ -10,9 +10,12 @@ let state = {
 };
 
 function escapeHtml(value) {
-  const div = document.createElement("div");
-  div.textContent = String(value ?? "");
-  return div.innerHTML;
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function setMessage(message, kind = "success") {
@@ -41,6 +44,14 @@ async function loadBoard() {
     renderBoard();
     setMessage("");
   } catch (error) {
+    if (error instanceof TypeError) {
+      setMessage(
+        "Read-only view: interactive editing needs the local board server. " +
+          "Ask your assistant to run senate-chair serve, then open http://127.0.0.1:8765.",
+        "warning"
+      );
+      return;
+    }
     setMessage(error.message, "danger");
   }
 }
@@ -83,11 +94,15 @@ function renderCard(caseData) {
   article.dataset.caseId = caseData.id;
 
   article.innerHTML = `
-    <div class="panel-heading">
-      <div class="case-heading">
-        <span class="drag-handle" draggable="true" title="Drag to another stage" aria-hidden="true">⋮⋮</span>
-        <h3 class="panel-title">${escapeHtml(caseData.id)}</h3>
-      </div>
+    <div class="panel-heading drag-handle" draggable="true" title="Drag to move this case to another stage">
+      <span class="grip" aria-hidden="true">
+        <svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" focusable="false">
+          <circle cx="2.5" cy="3" r="1.4"></circle><circle cx="7.5" cy="3" r="1.4"></circle>
+          <circle cx="2.5" cy="8" r="1.4"></circle><circle cx="7.5" cy="8" r="1.4"></circle>
+          <circle cx="2.5" cy="13" r="1.4"></circle><circle cx="7.5" cy="13" r="1.4"></circle>
+        </svg>
+      </span>
+      <h3 class="panel-title">${escapeHtml(caseData.id)}</h3>
     </div>
     <div class="panel-body">
       <form class="case-form" data-case-id="${escapeHtml(caseData.id)}">
@@ -151,9 +166,38 @@ function renderCard(caseData) {
   dragHandle.addEventListener("dragstart", event => {
     event.dataTransfer.setData("text/plain", caseData.id);
     event.dataTransfer.effectAllowed = "move";
+    if (event.dataTransfer.setDragImage) {
+      event.dataTransfer.setDragImage(article, 28, 20);
+    }
+    article.classList.add("dragging");
+  });
+  dragHandle.addEventListener("dragend", () => {
+    article.classList.remove("dragging");
   });
 
   return article;
+}
+
+function isCaseDrag(event) {
+  const types = event.dataTransfer ? Array.from(event.dataTransfer.types || []) : [];
+  return types.includes("text/plain");
+}
+
+function autoScrollCards(container, clientY) {
+  if (!container || container.scrollHeight <= container.clientHeight + 1) {
+    return;
+  }
+  const rect = container.getBoundingClientRect();
+  const edge = 56;
+  let delta = 0;
+  if (clientY < rect.top + edge) {
+    delta = -Math.ceil((rect.top + edge - clientY) / 4);
+  } else if (clientY > rect.bottom - edge) {
+    delta = Math.ceil((clientY - (rect.bottom - edge)) / 4);
+  }
+  if (delta) {
+    container.scrollTop += Math.max(-24, Math.min(24, delta));
+  }
 }
 
 function renderColumn(status) {
@@ -176,13 +220,37 @@ function renderColumn(status) {
     cardContainer.append(empty);
   }
 
-  section.addEventListener("dragover", event => {
-    event.preventDefault();
+  let dragDepth = 0;
+  section.addEventListener("dragenter", event => {
+    if (!isCaseDrag(event)) {
+      return;
+    }
+    dragDepth += 1;
     section.classList.add("drop-target");
   });
-  section.addEventListener("dragleave", () => section.classList.remove("drop-target"));
-  section.addEventListener("drop", async event => {
+  section.addEventListener("dragleave", event => {
+    if (!isCaseDrag(event)) {
+      return;
+    }
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      section.classList.remove("drop-target");
+    }
+  });
+  section.addEventListener("dragover", event => {
+    if (!isCaseDrag(event)) {
+      return;
+    }
     event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    autoScrollCards(cardContainer, event.clientY);
+  });
+  section.addEventListener("drop", async event => {
+    if (!isCaseDrag(event)) {
+      return;
+    }
+    event.preventDefault();
+    dragDepth = 0;
     section.classList.remove("drop-target");
     const caseId = event.dataTransfer.getData("text/plain");
     if (caseId) {
@@ -233,4 +301,6 @@ async function moveCase(caseId, status) {
   await saveCase(caseId, changes);
 }
 
-loadBoard();
+if (window.location.protocol !== "file:") {
+  loadBoard();
+}

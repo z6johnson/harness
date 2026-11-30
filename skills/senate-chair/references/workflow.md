@@ -2,11 +2,12 @@
 
 ## Intake
 
-1. Mail: search the Chair's own mailbox for messages received after the last-mail-run timestamp in `config.md`. Update the timestamp with `mark --root <root> --mail-run YYYY-MM-DD` only after all new messages are processed.
-2. Files: list unprocessed files in `<root>/intake/` and process each. Leave originals in place.
-3. Pasted: treat pasted text as one item with source `pasted`.
+1. Mail: search the linked mailbox for messages received after the `Last mail run` timestamp in `config.md`. Update the timestamp with `mark --root <root> --mail-run YYYY-MM-DD` only after all new messages are processed.
+2. Drive: list new or updated documents in the linked shared Google Drive repository (per `references/document-repository.md`) since the `Last drive run` timestamp. Update the timestamp with `mark --root <root> --drive-run YYYY-MM-DD` only after all new documents are processed.
+3. Files: list unprocessed files in `<root>/intake/` and process each. Leave originals in place.
+4. Pasted: treat pasted text as one item with source `pasted`.
 
-The selected account is recorded in `config.md` during setup. Use only that integration; when it is set to intake-folder-only, skip mail and calendar access entirely.
+The selected account and document repository are recorded in `config.md` during setup. Use only those links; when the account is set to intake-folder-only, skip mail and calendar access entirely.
 
 ## Processing (every item)
 
@@ -20,9 +21,25 @@ The selected account is recorded in `config.md` during setup. Use only that inte
    - High confidence: link automatically. Medium or low: the script attaches a review flag.
    - No open case matches: propose a new case with a one-line title.
 
-## process payload schema
+## Persisting an item
 
-Write this JSON to `<root>/tmp/payload.json`, then run `process --root <root> --payload <root>/tmp/payload.json`:
+Preferred: one `new-item` command per item, with no JSON file:
+
+```bash
+bin/senate-chair new-item --root <root> --source-type <email|file|pasted> \
+  [--ref "<message-id, subject+date, or file path>"] [--received YYYY-MM-DD] \
+  --summary "<120 words or fewer>" --topic "<taxonomy label>" \
+  --priority <Urgent|High|Normal|Low> \
+  [--deadline "YYYY-MM-DD|verbatim source sentence"] \
+  --case-action <new|existing> [--case-id SC-YYYY-NNN | --case-title "<one-line title>"] \
+  --confidence <high|medium|low> --reason "<why this link or new case>" \
+  [--suggested-owner "<unit or person>"] [--suggested-next-action "<one line>"] \
+  [--confidential]
+```
+
+Repeat `--deadline` for multiple deadlines. Legacy alternative: write the
+JSON schema below to `<root>/tmp/payload.json` and run `process --root <root>
+--payload <root>/tmp/payload.json`:
 
 ```json
 {
@@ -45,7 +62,7 @@ Write this JSON to `<root>/tmp/payload.json`, then run `process --root <root> --
 }
 ```
 
-Rules: `source.type` is `email`, `file`, or `pasted` (a `ref` is required for email and file). For an existing case, set `action` to `existing` and include `id`; omit `title`. For a new case, set `action` to `new` and include `title`. Set `confidential` to true for any routing-guide topic.
+Rules: `source.type` is `email`, `file`, or `pasted` (a `ref` is required for email and file). For Drive documents, use `file` with the Drive file name or ID as the reference. For an existing case, set `action` to `existing` and include `id`; omit `title`. For a new case, set `action` to `new` and include `title`. Set `confidential` to true for any routing-guide topic.
 
 ## Triage
 
@@ -56,7 +73,7 @@ Rules: `source.type` is `email`, `file`, or `pasted` (a `ref` is required for em
 
 ## Board and briefing
 
-- The board regenerates after every `process` and `triage`. To rebuild manually, run `board --root <root>`.
+- The board regenerates after every `new-item`, `process`, `triage`, and interactive board edit. To rebuild manually, run `board --root <root>`.
 - When creating or updating the board, use the `ucsd-branding` skill to apply the current UCSD Decorator 5 shell.
-- The interactive board supports inline case edits and drag-and-drop stage changes. Start it locally with `serve --root <root> --host 127.0.0.1 --port 8765`.
+- The interactive board supports inline case edits and drag-and-drop stage changes. Start it locally with `bin/senate-chair serve --root <root> --host 127.0.0.1 --port 8765`.
 - Briefing data comes from `brief --root <root>`: deadlines within 7 days (including overdue), Pending cases by days waiting, Active cases untouched for 5+ days, and items received since the last briefing. Synthesize it into 200 words or fewer with two or three suggested first actions.
