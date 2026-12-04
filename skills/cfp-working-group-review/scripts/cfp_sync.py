@@ -471,8 +471,20 @@ def import_all(home: Path, checkout: Path) -> list[dict[str, Any]]:
     return results
 
 
-def adopt_batch(home: Path, wg: str, csv_path: Path) -> dict[str, Any] | None:
-    """Pull shared state and return the shared review manifest for this CSV, if one exists."""
+def _shared_batch(checkout: Path, wg: str) -> dict[str, Any] | None:
+    for batch_file in sorted((checkout / "state" / wg).glob("*/batch.json")):
+        batch = load_json(batch_file, None)
+        if isinstance(batch, dict) and batch.get("batch_fingerprint"):
+            return batch
+    return None
+
+
+def adopt_batch(home: Path, wg: str, csv_path: Path | None = None) -> dict[str, Any] | None:
+    """Pull shared state and return the shared review manifest, if one exists.
+
+    With no CSV path, a second device adopts the published batch without reading
+    the original CSV. With a CSV path, the bytes must match the shared batch.
+    """
 
     if not enabled(home):
         return None
@@ -485,15 +497,21 @@ def adopt_batch(home: Path, wg: str, csv_path: Path) -> dict[str, Any] | None:
                 "This device and the shared state prepared different batches for the same working group. "
                 "Resolve the batch conflict before building another review page."
             )
+    shared_batch = _shared_batch(checkout_path(home), wg)
+    if not shared_batch:
+        return None
     batch = load_json(wg_dir(home, wg) / "batch.json", {})
     if not isinstance(batch, dict) or not batch.get("batch_fingerprint"):
         return None
-    try:
-        csv_sha = sha256_bytes(csv_path.read_bytes())
-    except OSError as exc:
-        raise SyncError(f"Could not read the CSV for shared batch matching: {exc}") from exc
-    if str(batch.get("csv_sha256", "")) != csv_sha:
+    if str(batch.get("batch_fingerprint")) != str(shared_batch.get("batch_fingerprint")):
         return None
+    if csv_path is not None:
+        try:
+            csv_sha = sha256_bytes(csv_path.read_bytes())
+        except OSError as exc:
+            raise SyncError(f"Could not read the CSV for shared batch matching: {exc}") from exc
+        if str(batch.get("csv_sha256", "")) != csv_sha:
+            return None
     manifest = load_json(wg_dir(home, wg) / "review" / "manifest.json", {})
     if not isinstance(manifest, dict) or not manifest.get("manifest_hash"):
         return None

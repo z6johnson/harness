@@ -552,6 +552,32 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result["review_manifest_hash"], self.manifest["manifest_hash"])
         self.assertEqual(result["submission_count"], 3)
 
+    def test_run_week_adopts_shared_batch_without_a_local_csv(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        self.assertTrue(cfp_sync.publish(self.home, "Publish initial batch")["ok"])
+
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(
+            second_home,
+            str(remote),
+            "Mila",
+            "main",
+            str(second_home / "shared"),
+            watcher=False,
+        )
+        self.assertEqual(list((second_home / "inbox" / "wg1").glob("*.csv")), [])
+
+        report = run_week(second_home, ["wg1"], False)
+        result = report["working_groups"]["wg1"]
+
+        self.assertTrue(result.get("shared"))
+        self.assertEqual(result["phase"], "awaiting_review")
+        self.assertEqual(result["review_manifest_hash"], self.manifest["manifest_hash"])
+        self.assertEqual(result["submission_count"], 3)
+        self.assertEqual(list((second_home / "inbox" / "wg1").glob("*.csv")), [])
+
     def test_review_only_device_serves_pages_but_never_claims_packages(self) -> None:
         remote = self.make_state_remote()
         cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))

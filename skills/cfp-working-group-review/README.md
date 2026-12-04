@@ -220,7 +220,7 @@ The watcher:
 
 The public skill repository holds code only. Review state includes proposals and emails, so it syncs through a separate private git repository, never the public skill repo and never the shared Drive tree.
 
-- The first device prepares the batch and publishes the manifest. The second device pulls and adopts that exact batch instead of preparing a second one.
+- The first device prepares the batch and publishes the manifest. The second device pulls and adopts that exact batch instead of preparing a second one, and does not need to download the CSV.
 - Each device verifies the manifest hash and batch fingerprint before serving the page.
 - Decisions merge per submission. The newest decision wins. If both reviewers decide the same submission differently within ten minutes, the page records a conflict and document generation is blocked until a reviewer decides that submission again.
 - Package approvals and Doc receipts are shared, so only one package can be approved or delivered.
@@ -319,6 +319,10 @@ Harness may also ask you to confirm each Google or Teams write at the connector 
 Use **Fix**. The review link must use a dotted host such as `http://review.localhost:8765`. A bare `localhost` or an IP address may not render as clickable in Teams.
 
 After the link changes, Harness must prepare the review manifest again and ask for a new review-message approval.
+
+### A large CSV was cut off
+
+Harness caps tool results, and a CSV's base64 payload can exceed that cap even when the Drive file is intact. If the decoded length does not match the item's reported size, the skill stops and never imports partial bytes. On a shared review, pull the published batch instead of downloading the CSV. If this device must prepare that WG, use a bounded export or split the CSV. Do not retry through another connector server or call a connector's localhost HTTP service.
 
 ### The review page will not open
 

@@ -25,6 +25,7 @@ The checkout is separate from the working state at `~/.cfp-working-group-review`
 ## Consistency Rules
 
 - The first device that prepares a batch publishes it. The other device pulls and adopts that exact batch instead of preparing a second one.
+- The second device does not need the original CSV. Adoption reads the published batch, scores, and manifest from the private state repo, so a CSV that is too large for a single connector result never blocks the second reviewer.
 - A device refuses to serve or publish when its batch fingerprint differs from the shared batch.
 - The review manifest is verified against its SHA-256 before adoption or import.
 - Decisions merge per submission. The newest `reviewed_at` wins, and the previous value stays in the conflict record when both reviewers decided the same submission within ten minutes.

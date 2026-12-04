@@ -862,17 +862,7 @@ def run_week(
     for wg in wgs:
         meta = wg_meta(wg)
         directory = wg_dir(home, wg)
-        try:
-            csv_path = (csv_overrides or {}).get(wg) or default_csv(home, wg)
-        except ValueError as exc:
-            report["working_groups"][wg] = {
-                "code": meta["code"],
-                "name": meta["name"],
-                "phase": "no_csv" if str(exc).startswith("No CSV in") else "needs_attention",
-                "message": str(exc),
-            }
-            continue
-
+        csv_path = (csv_overrides or {}).get(wg)
         if cfp_sync.enabled(home):
             try:
                 shared = cfp_sync.adopt_batch(home, wg, csv_path)
@@ -921,6 +911,18 @@ def run_week(
                     "review_message": shared.get("teams", {}).get("message", ""),
                     "review_approval_prompt": shared.get("approval_prompt", ""),
                     "next": "This device adopted the shared batch. Open the review link served by this device.",
+                }
+                continue
+
+        if csv_path is None:
+            try:
+                csv_path = default_csv(home, wg)
+            except ValueError as exc:
+                report["working_groups"][wg] = {
+                    "code": meta["code"],
+                    "name": meta["name"],
+                    "phase": "no_csv" if str(exc).startswith("No CSV in") else "needs_attention",
+                    "message": str(exc),
                 }
                 continue
 
@@ -1198,10 +1200,8 @@ def main(argv: list[str] | None = None) -> int:
             print_json(record_model_plan(home, args.wg, capabilities))
             return 0
         if args.command == "prepare-review":
-            csv_path = args.csv or default_csv(home, args.wg)
-            scores_path = args.scores or default_scores(home, args.wg)
             if cfp_sync.enabled(home):
-                shared = cfp_sync.adopt_batch(home, args.wg, csv_path)
+                shared = cfp_sync.adopt_batch(home, args.wg, args.csv)
                 if shared:
                     print_json({
                         "ok": True,
@@ -1214,6 +1214,8 @@ def main(argv: list[str] | None = None) -> int:
                         "next": "This device adopted the shared batch. Do not send a second review notice.",
                     })
                     return 0
+            csv_path = args.csv or default_csv(home, args.wg)
+            scores_path = args.scores or default_scores(home, args.wg)
             manifest = prepare_review(home, args.wg, csv_path, scores_path, args.new_batch)
             _publish_state(home, f"Prepare {args.wg} review batch")
             print_json({
