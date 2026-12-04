@@ -38,7 +38,7 @@ Do not ask the operator to choose a working group unless they ask to limit the r
 6. For a WG that needs scoring, create the five-criterion scoring template for the new rows only, record the model plan, and score them according to [references/scoring.md](references/scoring.md). Write the completed scores privately.
 7. Validate every score. Then render one review page per WG for the new rows and advance each WG to `awaiting_review`. If every row was already reviewed, report `no_new` and build no page.
 8. Serve all prepared review pages from one local review server with a distinct token per WG, and start or refresh the resident package watcher.
-9. Present the WG names, new-submission counts, skipped counts, exact Teams messages, manifest hashes, and model plan. Request the review-message approval, send only after it is recorded, and record the returned message IDs.
+9. Present the WG names, new-submission counts, skipped counts, exact Teams messages, manifest hashes, and model plan. Label the stage **Review page ready - waiting for approval to send the notice**, so it is not mistaken for a sent notice. Request the review-message approval, send only after it is recorded, and record the returned message IDs.
 10. During review, make no Docs. Wait for Mila's binary decisions. She generates the package from the bottom of the review page when every submission is decided.
 11. The review page stages only accepted submissions and records the one package approval against the exact manifest hash. The resident watcher executes only that approved manifest: it creates each Doc, records every receipt, sends the one package Teams message, and records its ID.
 
@@ -95,6 +95,7 @@ Two reviewers can work one batch from separate devices through a private git sta
 - Each device verifies the review manifest hash and the batch fingerprint before serving the page.
 - Decisions merge per submission. The newest decision wins, and divergent decisions within ten minutes become a visible conflict that blocks package generation on every device until resolved.
 - Either device can stage and approve the package. The approval syncs immediately; the package is executed once.
+- Adoption of a different shared batch is automatic when the local batch is already complete or `no_action`; the finished copy is archived under `history/`. Status reports `batch_origin`, the review URL, the review manifest hash, and the device's watcher role, thread, and schedule.
 - Exactly one device owns the package watcher. Configure the other device as review-only when its sync is set up; a review-only device serves the page and records decisions but never claims, creates Docs, or sends the package notice.
 - Each device serves its own local page. Share the link for the device that reviewer is using; a `review.localhost` URL does not cross machines.
 

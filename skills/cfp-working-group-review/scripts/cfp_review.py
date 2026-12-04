@@ -754,10 +754,18 @@ def record_message(home: Path, wg: str, stage: str, message_id: str) -> dict[str
 
 
 def status(home: Path, wg: str | None) -> dict[str, Any]:
+    watcher_state = load_json(home / "watcher.json", {})
+    watcher_state = watcher_state if isinstance(watcher_state, dict) else {}
     result: dict[str, Any] = {
         "home": str(home),
         "config": str(config_path(home)),
         "sync": cfp_sync.status(home),
+        "watcher": {
+            "role": cfp_sync.status(home).get("watcher_role", "package"),
+            "thread_id": watcher_state.get("thread_id", ""),
+            "schedule_id": watcher_state.get("schedule_id", ""),
+            "status": watcher_state.get("status", "not_started"),
+        },
         "working_groups": {},
     }
     keys = [wg] if wg else list(WG_SPECS)
@@ -769,6 +777,8 @@ def status(home: Path, wg: str | None) -> dict[str, Any]:
         approval = load_json(directory / "package" / "approval.json", {})
         request = load_json(directory / "package" / "generate_request.json", {})
         watch = load_json(directory / "package" / "watch.json", {})
+        review_manifest = load_json(directory / "review" / "manifest.json", {})
+        review_manifest = review_manifest if isinstance(review_manifest, dict) else {}
         receipts = read_receipts(home, key) if directory.exists() else {"documents": {}}
         receipt = load_json(directory / "package" / "receipt.json", {})
         submissions = batch.get("submissions", []) if isinstance(batch, dict) else []
@@ -810,6 +820,9 @@ def status(home: Path, wg: str | None) -> dict[str, Any]:
             "code": WG_SPECS[key]["code"],
             "name": WG_SPECS[key]["name"],
             "batch_fingerprint": batch.get("batch_fingerprint", "") if isinstance(batch, dict) else "",
+            "batch_origin": cfp_sync.batch_origin(home, key),
+            "review_manifest_hash": review_manifest.get("manifest_hash", ""),
+            "review_url": review_manifest.get("review_url", ""),
             "progress": progress,
             "phase": phase,
             "model_plan": batch.get("model_plan", {}) if isinstance(batch, dict) else {},
@@ -865,7 +878,9 @@ def run_week(
         csv_path = (csv_overrides or {}).get(wg)
         if cfp_sync.enabled(home):
             try:
-                shared = cfp_sync.adopt_batch(home, wg, csv_path)
+                shared = cfp_sync.adopt_batch(
+                    home, wg, csv_path, allow_replace=_batch_is_terminal(home, wg)
+                )
             except cfp_sync.SyncError as exc:
                 report["working_groups"][wg] = {
                     "code": meta["code"],
@@ -1201,7 +1216,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "prepare-review":
             if cfp_sync.enabled(home):
-                shared = cfp_sync.adopt_batch(home, args.wg, args.csv)
+                shared = cfp_sync.adopt_batch(
+                    home, args.wg, args.csv, allow_replace=_batch_is_terminal(home, args.wg)
+                )
                 if shared:
                     print_json({
                         "ok": True,
