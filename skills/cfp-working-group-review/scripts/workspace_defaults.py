@@ -50,6 +50,7 @@ WORKSPACE_DEFAULTS: dict[str, Any] = {
         "branch": "main",
         "checkout": "~/.cfp-working-group-review/shared",
         "reviewer": "",
+        "watcher": True,
     },
     "working_groups": {
         key: {

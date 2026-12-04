@@ -18,7 +18,7 @@ The skill exposes seven friendly Harness controls. The default invocation is **S
 | Start review | `$cfp-working-group-review Review this week` | start, begin, kick off, run | Checks the environment, resolves the model plan, finds new Input CSVs, scores submissions with the pinned scoring model type, prepares review pages, starts the package watcher, and advances to the first human gate. |
 | Finish now | `$cfp-working-group-review Finish` | deliver, complete the packages, process approved packages | Immediately runs the watcher once for every approved package instead of waiting for its next cycle. `Continue` remains an alias. |
 | Watch | `$cfp-working-group-review Watch` | watcher, background, watch packages, resume the watcher | Starts or repairs the resident package watcher and processes any approved package now. |
-| Share review | `$cfp-working-group-review Share review` | sync, shared review, two reviewers, my other device | Configures the private state repository, publishes the current batch, pulls the latest shared manifest and decisions, and reports conflicts. |
+| Share review | `$cfp-working-group-review Share review` | sync, shared review, two reviewers, my other device | Configures the private state repository, chooses the device role (package owner or review-only), publishes the current batch, pulls the latest manifest and decisions, and reports conflicts. |
 | Status | `$cfp-working-group-review Status` | progress, where are we, what's left | Reports phase, review progress, accepted count, package state, watcher state, and blockers for every WG. |
 | Fix | `$cfp-working-group-review Fix` | repair, retry safely, something failed, it broke | Diagnoses an interrupted release, missing receipt, stale generation request, or stopped watcher without creating duplicates. |
 | Start over | `$cfp-working-group-review Start over` | new batch, fresh review, replace this week | Archives the current local working copy and deliberately begins again from the current Input CSV. Use only after reconciling any Docs already created. |
@@ -94,7 +94,8 @@ Two reviewers can work one batch from separate devices through a private git sta
 - The first device prepares the batch and publishes the exact review manifest. The other device pulls and adopts that batch instead of preparing a second one.
 - Each device verifies the review manifest hash and the batch fingerprint before serving the page.
 - Decisions merge per submission. The newest decision wins, and divergent decisions within ten minutes become a visible conflict that blocks package generation on every device until resolved.
-- Package approvals and Doc receipts are shared, so either device can generate, approve, or reconcile without creating a second package.
+- Either device can stage and approve the package. The approval syncs immediately; the package is executed once.
+- Exactly one device owns the package watcher. Configure the other device as review-only when its sync is set up; a review-only device serves the page and records decisions but never claims, creates Docs, or sends the package notice.
 - Each device serves its own local page. Share the link for the device that reviewer is using; a `review.localhost` URL does not cross machines.
 
 ## Source access

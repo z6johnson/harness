@@ -44,13 +44,13 @@ The first action checks the Harness environment before any external write and re
 
 Two reviewers can work the same batch from separate machines. Create one **private** git repository for review state, for example `cfp-review-state`, and add each reviewer as a collaborator. Do not use the public skill repository for state; it contains proposals and work emails.
 
-On the first device, say **Share review** and give the private repository URL. On the second device, install the same skill version, then say **Share review** with the same URL. The first device publishes the manifest; the second adopts it and serves the same token. Decisions and package approvals sync through per-submission files, and a genuine disagreement blocks document generation until it is resolved.
+On the first device, say **Share review** and give the private repository URL. On the second device, install the same skill version, then say **Share review** with the same URL and choose review-only mode. The first device publishes the manifest and owns the package watcher; the second adopts the same batch and serves the same token path on its own loopback. Either reviewer can record decisions and approve the package. Decisions and package approvals sync through per-submission files, and a genuine disagreement blocks document generation until it is resolved.
 
 Each device still serves its own local page. Send each reviewer the link for their own machine. [references/shared-review.md](references/shared-review.md) has the full setup and conflict rules.
 
 ## 4. Let the review cycle start the watcher
 
-The normal **Review this week** action creates one resident watcher thread for the cycle, with Google and Teams connector access, and a recurring scheduled task every 60 seconds. It registers the thread and schedule in private local state. A page approval wakes the watcher; the schedule is the fallback.
+The normal **Review this week** action creates one resident watcher thread for the cycle on the package-owning device, with Google and Teams connector access, and a recurring scheduled task every 60 seconds. A review-only device never creates a watcher, even if asked to. It registers the thread and schedule in private local state. A page approval wakes the watcher; the schedule is the fallback.
 
 If the watcher stops or the thread is lost, say:
 

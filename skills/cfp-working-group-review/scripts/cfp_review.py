@@ -1139,6 +1139,11 @@ def build_parser() -> argparse.ArgumentParser:
     sync_init.add_argument("--reviewer", default="", help="Name recorded for this device")
     sync_init.add_argument("--branch", default="main")
     sync_init.add_argument("--checkout", default="~/.cfp-working-group-review/shared")
+    sync_init.add_argument(
+        "--no-watcher",
+        action="store_true",
+        help="Make this a review-only device: serve the page and record decisions, but never claim packages",
+    )
 
     sub.add_parser("sync-status", help="Show shared-state status and conflicts")
     sub.add_parser("sync-pull", help="Pull shared state and merge decisions")
@@ -1222,7 +1227,16 @@ def main(argv: list[str] | None = None) -> int:
             })
             return 0
         if args.command == "sync-init":
-            print_json(cfp_sync.configure(home, args.remote, args.reviewer, args.branch, args.checkout))
+            print_json(
+                cfp_sync.configure(
+                    home,
+                    args.remote,
+                    args.reviewer,
+                    args.branch,
+                    args.checkout,
+                    watcher=not args.no_watcher,
+                )
+            )
             return 0
         if args.command == "sync-status":
             print_json(cfp_sync.status(home))

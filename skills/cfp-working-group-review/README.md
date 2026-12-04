@@ -224,6 +224,8 @@ The public skill repository holds code only. Review state includes proposals and
 - Each device verifies the manifest hash and batch fingerprint before serving the page.
 - Decisions merge per submission. The newest decision wins. If both reviewers decide the same submission differently within ten minutes, the page records a conflict and document generation is blocked until a reviewer decides that submission again.
 - Package approvals and Doc receipts are shared, so only one package can be approved or delivered.
+- Either reviewer can generate and approve the package from their own page. The approval syncs, and the device that owns the watcher executes it.
+- Exactly one device runs the package watcher. Set the other device up as review-only during **Share review**; it serves pages and records decisions but never claims a package.
 - Each reviewer opens the review link served by their own device. A `review.localhost` link does not cross machines.
 
 See [Shared Review](references/shared-review.md) for setup and failure handling.

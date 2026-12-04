@@ -41,6 +41,7 @@ def sync_settings(home: Path) -> dict[str, Any]:
         "branch": str(raw.get("branch", DEFAULT_BRANCH)).strip() or DEFAULT_BRANCH,
         "checkout": str(raw.get("checkout", DEFAULT_CHECKOUT)).strip() or DEFAULT_CHECKOUT,
         "reviewer": str(raw.get("reviewer", "")).strip(),
+        "watcher": bool(raw.get("watcher", True)),
     }
 
 
@@ -116,7 +117,14 @@ def ensure_checkout(home: Path) -> Path:
     return path
 
 
-def configure(home: Path, remote: str, reviewer: str = "", branch: str = DEFAULT_BRANCH, checkout: str = DEFAULT_CHECKOUT) -> dict[str, Any]:
+def configure(
+    home: Path,
+    remote: str,
+    reviewer: str = "",
+    branch: str = DEFAULT_BRANCH,
+    checkout: str = DEFAULT_CHECKOUT,
+    watcher: bool = True,
+) -> dict[str, Any]:
     config = load_effective_config(config_path(home))
     config = dict(config)
     config["sync"] = {
@@ -125,6 +133,7 @@ def configure(home: Path, remote: str, reviewer: str = "", branch: str = DEFAULT
         "branch": (branch or DEFAULT_BRANCH).strip(),
         "checkout": (checkout or DEFAULT_CHECKOUT).strip(),
         "reviewer": reviewer.strip(),
+        "watcher": bool(watcher),
     }
     write_json_atomic(config_path(home), config)
     path = ensure_checkout(home)
@@ -404,11 +413,12 @@ def _import_batch(home: Path, wg: str, source: Path) -> dict[str, Any]:
     remote_manifest = load_json(remote_package / "manifest.json", {})
     if isinstance(remote_manifest, dict) and remote_manifest.get("manifest_hash"):
         local_manifest = load_json(local_package / "manifest.json", {})
-        if isinstance(local_manifest, dict) and local_manifest.get("manifest_hash") not in {"", remote_manifest.get("manifest_hash")}:
+        local_hash = str(local_manifest.get("manifest_hash", "")) if isinstance(local_manifest, dict) else ""
+        if local_hash and local_hash != remote_manifest.get("manifest_hash"):
             _record_conflict(
                 home,
                 wg,
-                {"type": "package", "local_hash": local_manifest.get("manifest_hash"), "remote_hash": remote_manifest.get("manifest_hash"), "detected_at": utc_now()},
+                {"type": "package", "local_hash": local_hash, "remote_hash": remote_manifest.get("manifest_hash"), "detected_at": utc_now()},
             )
         else:
             _copy_file(remote_package / "manifest.json", local_package / "manifest.json")
@@ -416,11 +426,12 @@ def _import_batch(home: Path, wg: str, source: Path) -> dict[str, Any]:
     remote_approval = load_json(remote_package / "approval.json", {})
     if isinstance(remote_approval, dict) and remote_approval.get("manifest_hash"):
         local_approval = load_json(local_package / "approval.json", {})
-        if isinstance(local_approval, dict) and local_approval.get("manifest_hash") not in {"", remote_approval.get("manifest_hash")}:
+        local_hash = str(local_approval.get("manifest_hash", "")) if isinstance(local_approval, dict) else ""
+        if local_hash and local_hash != remote_approval.get("manifest_hash"):
             _record_conflict(
                 home,
                 wg,
-                {"type": "approval", "local_hash": local_approval.get("manifest_hash"), "remote_hash": remote_approval.get("manifest_hash"), "detected_at": utc_now()},
+                {"type": "approval", "local_hash": local_hash, "remote_hash": remote_approval.get("manifest_hash"), "detected_at": utc_now()},
             )
         else:
             _copy_file(remote_package / "approval.json", local_package / "approval.json")
@@ -564,6 +575,8 @@ def status(home: Path) -> dict[str, Any]:
         "branch": settings["branch"],
         "checkout": settings["checkout"],
         "reviewer": settings["reviewer"],
+        "watcher": settings["watcher"],
+        "watcher_role": "package" if settings["watcher"] else "review-only",
         "last_sync": _LAST_SYNC or stored.get("synced_at", ""),
         "last_error": _LAST_ERROR or stored.get("error", ""),
         "conflicts": {wg: read_conflicts(home, wg) for wg in sorted(WG_SPECS) if read_conflicts(home, wg)},

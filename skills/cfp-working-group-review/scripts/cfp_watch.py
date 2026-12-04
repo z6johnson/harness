@@ -30,6 +30,26 @@ def watcher_path(home: Path) -> Path:
     return home / "watcher.json"
 
 
+def watcher_role(home: Path) -> str:
+    """Return "package" or "review-only" for this device.
+
+    Shared-state sync lets every device serve a review page. Exactly one device
+    should execute packages; the other runs with sync.watcher set to false.
+    """
+
+    if not cfp_sync.enabled(home):
+        return "package"
+    return "package" if cfp_sync.sync_settings(home)["watcher"] else "review-only"
+
+
+def require_package_role(home: Path) -> None:
+    if watcher_role(home) == "review-only":
+        raise ValueError(
+            "This device is configured as review-only (sync.watcher is false). "
+            "Approve packages here and let the device that owns the watcher generate the documents."
+        )
+
+
 def read_watcher(home: Path) -> dict[str, Any]:
     data = load_json(watcher_path(home), {})
     return data if isinstance(data, dict) else {}
@@ -42,6 +62,7 @@ def register(
     t3_command: str = "t3",
     interval_seconds: int = 60,
 ) -> dict[str, Any]:
+    require_package_role(home)
     thread_id = thread_id.strip()
     schedule_id = schedule_id.strip()
     if not thread_id:
@@ -74,6 +95,8 @@ def stop(home: Path) -> dict[str, Any]:
 def notify(home: Path, wg: str, manifest_hash: str) -> bool:
     """Best-effort immediate wake of the watcher thread; the schedule is the fallback."""
 
+    if watcher_role(home) == "review-only":
+        return False
     watcher = read_watcher(home)
     thread_id = str(watcher.get("thread_id", "")).strip()
     if not thread_id or watcher.get("status") != "active":
@@ -172,6 +195,8 @@ def package_status(home: Path, wg: str) -> dict[str, Any] | None:
 def scan(home: Path, include_claimed: bool = False) -> dict[str, Any]:
     if cfp_sync.enabled(home):
         cfp_sync.pull(home)
+    if watcher_role(home) == "review-only":
+        return {"ok": True, "pending": [], "count": 0, "watcher_role": "review-only"}
     packages = []
     for wg in WG_SPECS:
         status = package_status(home, wg)
@@ -180,10 +205,11 @@ def scan(home: Path, include_claimed: bool = False) -> dict[str, Any]:
         if status["claimed"] and not include_claimed:
             continue
         packages.append(status)
-    return {"ok": True, "pending": packages, "count": len(packages)}
+    return {"ok": True, "pending": packages, "count": len(packages), "watcher_role": "package"}
 
 
 def claim(home: Path, wg: str, watcher_id: str) -> bool:
+    require_package_role(home)
     base = package_dir(home, wg)
     base.mkdir(parents=True, exist_ok=True)
     lock_path = base / ".watch.lock"

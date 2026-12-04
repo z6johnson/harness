@@ -2,7 +2,7 @@
 
 The package watcher is a dedicated Harness agent thread with Google Workspace and Microsoft 365 connector access, plus a recurring Harness scheduled task. It is not a shell daemon. It never stores OAuth tokens, never reads a CSV, and never creates a Doc without a page-recorded package approval.
 
-Start one watcher thread per review cycle. The watcher may handle every WG, but it processes only one approved package at a time.
+Start one watcher thread per review cycle, on exactly one device. That device is the package owner. Every other device in the shared review runs review-only, records its approval through sync, and never starts a watcher thread. The watcher may handle every WG, but it processes only one approved package at a time.
 
 ## Watch thread prompt
 

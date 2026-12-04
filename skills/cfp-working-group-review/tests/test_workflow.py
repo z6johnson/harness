@@ -22,7 +22,7 @@ sys.path.insert(0, str(SCRIPTS))
 from cfp_data import load_json, load_submissions, manual_review_flags, validate_scores, write_json_atomic  # noqa: E402
 import cfp_sync  # noqa: E402
 from model_contract import DEFAULT_CAPABILITIES, default_plan, resolve_plan  # noqa: E402
-from cfp_watch import claim, mark_done, scan  # noqa: E402
+from cfp_watch import claim, mark_done, notify, register, scan, watcher_role  # noqa: E402
 from review_web import render_review_page  # noqa: E402
 from cfp_review import (  # noqa: E402
     approve,
@@ -551,6 +551,42 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result["phase"], "awaiting_review")
         self.assertEqual(result["review_manifest_hash"], self.manifest["manifest_hash"])
         self.assertEqual(result["submission_count"], 3)
+
+    def test_review_only_device_serves_pages_but_never_claims_packages(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        self.assertTrue(cfp_sync.publish(self.home, "Publish initial batch")["ok"])
+
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(
+            second_home,
+            str(remote),
+            "Mila",
+            "main",
+            str(second_home / "shared"),
+            watcher=False,
+        )
+
+        self.assertEqual(watcher_role(second_home), "review-only")
+        self.assertEqual(cfp_sync.status(second_home)["watcher_role"], "review-only")
+        self.assertIsNotNone(cfp_sync.adopt_batch(second_home, "wg1", self.csv_path))
+
+        self.decide_all()
+        app = self.review_app()
+        generated = app.generate()
+        app.approve(generated["manifest_hash"], "Reviewer (review page)", "Approved from the review-only device.")
+        self.assertTrue(cfp_sync.publish(self.home, "Package approval")["ok"])
+        self.assertTrue(cfp_sync.pull(second_home)["ok"])
+
+        approval = load_json(wg_dir(second_home, "wg1") / "package" / "approval.json", {})
+        self.assertEqual(approval.get("manifest_hash"), generated["manifest_hash"])
+        self.assertEqual(scan(second_home)["count"], 0)
+        self.assertFalse(notify(second_home, "wg1", generated["manifest_hash"]))
+        with self.assertRaisesRegex(ValueError, "review-only"):
+            register(second_home, "thread-1", "schedule-1")
+        with self.assertRaisesRegex(ValueError, "review-only"):
+            claim(second_home, "wg1", "watcher-a")
 
     def test_user_facing_skill_surface_uses_only_harness_actions(self) -> None:
         docs = [

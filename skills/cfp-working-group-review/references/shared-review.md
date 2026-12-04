@@ -17,7 +17,7 @@ Each batch lives under `state/<wg>/<batch_fingerprint>/`. The manifest hash and 
 
 1. Create a private repository, for example `cfp-review-state`. Do not make it public.
 2. In the skill, run **Share review**. It records the remote, clones it to the private sync checkout, and publishes the current batch.
-3. On the second device, install the same skill version, pull the private repository once, and run **Share review** with the same remote and that reviewer's name.
+3. On the second device, install the same skill version, pull the private repository once, and run **Share review** with the same remote and that reviewer's name. Choose review-only mode on this device during setup.
 4. Add each reviewer as a collaborator on the private repository. Never add a public link.
 
 The checkout is separate from the working state at `~/.cfp-working-group-review`. It is a regular git clone, so each device uses its normal GitHub credentials. The skill never stores a token itself.
@@ -30,6 +30,7 @@ The checkout is separate from the working state at `~/.cfp-working-group-review`
 - Decisions merge per submission. The newest `reviewed_at` wins, and the previous value stays in the conflict record when both reviewers decided the same submission within ten minutes.
 - A conflict blocks document generation on every device until a reviewer records a decision for that submission again.
 - Package approvals are single-hash. Two different approved hashes are a hard error, never a silent overwrite.
+- Exactly one device owns the package watcher. A review-only device records the same approval but never claims it, creates Docs, or sends the package notice.
 - Doc receipts merge by submission ID. A completed receipt is never recreated.
 
 ## Review Links
@@ -37,6 +38,20 @@ The checkout is separate from the working state at `~/.cfp-working-group-review`
 Each device serves its own local review page. The shared batch keeps the same token, so the path is identical, but the host is local to each machine. Give each reviewer the link for their own device. Do not send one reviewer a `review.localhost` URL that points at the other machine.
 
 If both reviewers should open one URL, put the review server on one always-on machine and share that machine's address through an approved private network path. Do not use a public tunnel for proposal data.
+
+## Review-Only Devices
+
+Every device can run its own review page, but only one device should generate documents. On the non-owning device, **Share review** records `sync.watcher: false`, and Status reports `review-only`.
+
+A review-only device still:
+
+- serves the current shared batch and the same review token path on its own loopback;
+- records decisions, conflicts, and package approvals;
+- publishes those changes so the owning device sees them.
+
+It does not register a watcher thread, claim a package, create Docs, or send the package notice. The approval itself is shared, so a reviewer can approve from either page and the owning watcher executes it.
+
+To change roles deliberately, run **Share review** again on the device that should own the watcher. Never run two watchers on one batch.
 
 ## Failure Handling
 
