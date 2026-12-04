@@ -130,7 +130,7 @@ The optional note is the reviewer's explanation, especially for an override.
 
 At the bottom of the page, **Generate submission documents** becomes available only when every submission is decided. It stages only accepted submissions and shows the exact accepted count, destination Output folder, and manifest hash. The same click queues a review-complete Teams notice to Zach, naming the reviewer, counts, and Output folder. The reviewer confirms with **Create N documents**. That click records the one package approval. Decisions lock at that point; **Cancel** before approval clears the staged package and its operator notice, and unlocks them.
 
-If no submission was accepted, the control reads **Complete with no documents**. It closes the WG as `no_action` without creating a Doc, sending a package message, or asking for approval.
+If no submission was accepted, the control reads **Complete with no documents**. It closes the WG as `no_action` without creating a Doc or sending a package message. It still queues the review-complete notice to Zach and asks for no package approval.
 
 ## Package delivery
 

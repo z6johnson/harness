@@ -452,9 +452,24 @@ def _import_batch(home: Path, wg: str, source: Path) -> dict[str, Any]:
         else:
             _copy_file(remote_package / "approval.json", local_package / "approval.json")
 
-    for name in ("generate_request.json", "receipt.json", "operator_notice.json", "operator_receipt.json"):
+    for name in ("generate_request.json", "receipt.json"):
         if not (local_package / name).exists():
             _copy_file(remote_package / name, local_package / name)
+
+    remote_notice = load_json(remote_package / "operator_notice.json", {})
+    if isinstance(remote_notice, dict) and remote_notice.get("manifest_hash"):
+        local_notice = load_json(local_package / "operator_notice.json", {})
+        local_notice = local_notice if isinstance(local_notice, dict) else {}
+        replace_notice = not local_notice.get("manifest_hash")
+        if local_notice.get("manifest_hash") and local_notice.get("manifest_hash") != remote_notice.get("manifest_hash"):
+            remote_time = _timestamp(remote_notice.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)
+            local_time = _timestamp(local_notice.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)
+            replace_notice = remote_time > local_time
+        if replace_notice:
+            _copy_file(remote_package / "operator_notice.json", local_package / "operator_notice.json")
+            (local_package / "operator_receipt.json").unlink(missing_ok=True)
+    if not (local_package / "operator_receipt.json").exists():
+        _copy_file(remote_package / "operator_receipt.json", local_package / "operator_receipt.json")
     for name in ("receipts.json", "watch.json"):
         remote_payload = load_json(remote_package / name, None)
         if not isinstance(remote_payload, dict):
