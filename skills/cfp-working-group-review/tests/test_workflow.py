@@ -578,6 +578,34 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result["submission_count"], 3)
         self.assertEqual(list((second_home / "inbox" / "wg1").glob("*.csv")), [])
 
+    def test_adopt_batch_replaces_a_finished_local_batch(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        self.assertTrue(cfp_sync.publish(self.home, "Publish initial batch")["ok"])
+
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(second_home, str(remote), "Mila", "main", str(second_home / "shared"))
+        stale = wg_dir(second_home, "wg1")
+        stale.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(stale / "batch.json", {"batch_fingerprint": "stale-batch"})
+
+        manifest = cfp_sync.adopt_batch(second_home, "wg1", allow_replace=True)
+
+        self.assertIsNotNone(manifest)
+        self.assertEqual(manifest["manifest_hash"], self.manifest["manifest_hash"])
+        self.assertEqual(cfp_sync.batch_origin(second_home, "wg1"), "shared")
+        self.assertEqual(len(list((stale / "history").glob("*/batch.json"))), 1)
+
+    def test_status_surfaces_review_link_and_watcher_owner(self) -> None:
+        report = status(self.home, "wg1")
+        group = report["working_groups"]["wg1"]
+        self.assertEqual(group["review_url"], self.manifest["review_url"])
+        self.assertEqual(group["review_manifest_hash"], self.manifest["manifest_hash"])
+        self.assertEqual(group["batch_origin"], "local")
+        self.assertEqual(report["watcher"]["role"], "package")
+        self.assertEqual(report["watcher"]["status"], "not_started")
+
     def test_review_only_device_serves_pages_but_never_claims_packages(self) -> None:
         remote = self.make_state_remote()
         cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))

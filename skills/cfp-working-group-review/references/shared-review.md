@@ -26,7 +26,9 @@ The checkout is separate from the working state at `~/.cfp-working-group-review`
 
 - The first device that prepares a batch publishes it. The other device pulls and adopts that exact batch instead of preparing a second one.
 - The second device does not need the original CSV. Adoption reads the published batch, scores, and manifest from the private state repo, so a CSV that is too large for a single connector result never blocks the second reviewer.
-- A device refuses to serve or publish when its batch fingerprint differs from the shared batch.
+- A device refuses to serve or publish when its batch fingerprint differs from the shared batch while that local batch still has open review or package work.
+- When the local batch is already complete or `no_action`, adopting a different shared batch archives the finished copy under `history/` automatically. No manual state surgery is needed to switch batches.
+- Status reports the adopted batch as `batch_origin: shared` and includes the review URL and review manifest hash for every working group, including adopted ones.
 - The review manifest is verified against its SHA-256 before adoption or import.
 - Decisions merge per submission. The newest `reviewed_at` wins, and the previous value stays in the conflict record when both reviewers decided the same submission within ten minutes.
 - A conflict blocks document generation on every device until a reviewer records a decision for that submission again.

@@ -479,11 +479,38 @@ def _shared_batch(checkout: Path, wg: str) -> dict[str, Any] | None:
     return None
 
 
-def adopt_batch(home: Path, wg: str, csv_path: Path | None = None) -> dict[str, Any] | None:
+def batch_origin(home: Path, wg: str) -> str:
+    """Return "shared" when the local batch matches the published shared batch."""
+
+    if not enabled(home):
+        return "local"
+    local = load_json(wg_dir(home, wg) / "batch.json", {})
+    local_fingerprint = str(local.get("batch_fingerprint", "")) if isinstance(local, dict) else ""
+    if not local_fingerprint:
+        return "local"
+    checkout = checkout_path(home)
+    if not checkout.is_dir():
+        return "local"
+    shared = _shared_batch(checkout, wg)
+    if isinstance(shared, dict) and str(shared.get("batch_fingerprint", "")) == local_fingerprint:
+        return "shared"
+    return "local"
+
+
+def adopt_batch(
+    home: Path,
+    wg: str,
+    csv_path: Path | None = None,
+    allow_replace: bool = False,
+) -> dict[str, Any] | None:
     """Pull shared state and return the shared review manifest, if one exists.
 
     With no CSV path, a second device adopts the published batch without reading
     the original CSV. With a CSV path, the bytes must match the shared batch.
+
+    With allow_replace, a finished local batch is archived automatically when the
+    shared state publishes a different one, so switching to a shared batch needs
+    no manual state surgery.
     """
 
     if not enabled(home):
@@ -491,6 +518,15 @@ def adopt_batch(home: Path, wg: str, csv_path: Path | None = None) -> dict[str, 
     result = pull(home)
     if not result.get("ok"):
         raise SyncError(result.get("error", "Shared state is unavailable."))
+    batch_conflicts = [item for item in read_conflicts(home, wg) if item.get("type") == "batch"]
+    if batch_conflicts and allow_replace:
+        # Local import keeps cfp_review -> cfp_sync one-directional at import time.
+        from cfp_review import _archive_current
+
+        _archive_current(home, wg)
+        result = pull(home)
+        if not result.get("ok"):
+            raise SyncError(result.get("error", "Shared state is unavailable."))
     for conflict in read_conflicts(home, wg):
         if conflict.get("type") == "batch":
             raise SyncError(
