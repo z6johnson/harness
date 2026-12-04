@@ -873,6 +873,57 @@ def run_week(
             }
             continue
 
+        if cfp_sync.enabled(home):
+            try:
+                shared = cfp_sync.adopt_batch(home, wg, csv_path)
+            except cfp_sync.SyncError as exc:
+                report["working_groups"][wg] = {
+                    "code": meta["code"],
+                    "name": meta["name"],
+                    "phase": "sync_blocked",
+                    "message": str(exc),
+                    "next": "Resolve the shared-state problem before preparing another review batch.",
+                }
+                continue
+            if shared:
+                shared_batch = load_json(directory / "batch.json", {})
+                shared_batch = shared_batch if isinstance(shared_batch, dict) else {}
+                shared_decisions = load_json(directory / "decisions.json", {})
+                shared_decisions = shared_decisions if isinstance(shared_decisions, dict) else {}
+                shared_submissions = shared_batch.get("submissions", [])
+                shared_progress = review_progress(shared_submissions, shared_decisions) if isinstance(shared_submissions, list) else None
+                shared_manifest = load_json(directory / "package" / "manifest.json", {})
+                shared_request = load_json(directory / "package" / "generate_request.json", {})
+                shared_approval = load_json(directory / "package" / "approval.json", {})
+                shared_manifest = shared_manifest if isinstance(shared_manifest, dict) else {}
+                shared_request = shared_request if isinstance(shared_request, dict) else {}
+                shared_approval = shared_approval if isinstance(shared_approval, dict) else {}
+                if isinstance(shared_progress, dict) and shared_progress.get("awaiting"):
+                    shared_phase = "awaiting_review"
+                elif shared_manifest.get("no_action") or shared_request.get("no_action"):
+                    shared_phase = "no_action"
+                elif shared_request.get("manifest_hash") and shared_approval.get("manifest_hash") == shared_request.get("manifest_hash"):
+                    shared_phase = "package_approved"
+                elif shared_request.get("manifest_hash"):
+                    shared_phase = "generation_requested"
+                else:
+                    shared_phase = "ready_to_generate"
+                report["working_groups"][wg] = {
+                    "code": meta["code"],
+                    "name": meta["name"],
+                    "phase": shared_phase,
+                    "submission_count": len(shared_submissions),
+                    "shared": True,
+                    "batch_fingerprint": shared_batch.get("batch_fingerprint", ""),
+                    "progress": shared_progress,
+                    "review_url": shared["review_url"],
+                    "review_manifest_hash": shared["manifest_hash"],
+                    "review_message": shared.get("teams", {}).get("message", ""),
+                    "review_approval_prompt": shared.get("approval_prompt", ""),
+                    "next": "This device adopted the shared batch. Open the review link served by this device.",
+                }
+                continue
+
         submissions, csv_meta, carried = load_new_submissions(home, wg, csv_path)
         excluded = csv_meta.get("excluded", [])
         if not submissions:
@@ -952,6 +1003,7 @@ def run_week(
             continue
 
         review_manifest = prepare_review(home, wg, csv_path, scores_path, False)
+        _publish_state(home, f"Prepare {wg} review batch")
         current_batch = require_batch(home, wg)
         current_decisions = load_json(directory / "decisions.json", {})
         current_decisions = current_decisions if isinstance(current_decisions, dict) else {}

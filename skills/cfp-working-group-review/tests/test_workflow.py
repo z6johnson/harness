@@ -534,6 +534,24 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare_package(self.home, "wg1")
 
+    def test_run_week_adopts_the_shared_batch_without_rescoring(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        self.assertTrue(cfp_sync.publish(self.home, "Publish initial batch")["ok"])
+
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(second_home, str(remote), "Mila", "main", str(second_home / "shared"))
+        shutil.copy2(self.csv_path, second_home / "inbox" / "wg1" / "wg1.csv")
+
+        report = run_week(second_home, ["wg1"], False)
+        result = report["working_groups"]["wg1"]
+
+        self.assertTrue(result.get("shared"))
+        self.assertEqual(result["phase"], "awaiting_review")
+        self.assertEqual(result["review_manifest_hash"], self.manifest["manifest_hash"])
+        self.assertEqual(result["submission_count"], 3)
+
     def test_user_facing_skill_surface_uses_only_harness_actions(self) -> None:
         docs = [
             SKILL_ROOT / "SKILL.md",
