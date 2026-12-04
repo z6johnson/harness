@@ -1,64 +1,101 @@
 ---
 name: cfp-working-group-review
-description: Run the UC AI CFP weekly working-group review through Harness actions, including Input intake, scoring, review, and approved Output Docs. Use when asked to start, continue, check, or repair the weekly CFP workflow.
+description: Run the UC AI CFP weekly working-group review through Harness actions, including Input intake, scoring with pinned models, review-page document generation, and approved Output Docs.
 ---
 
 # CFP Working Group Review
 
-This is a Harness-native workflow. The operator uses the skill chip and chat actions only. Do not show Python or terminal instructions, ask the operator to run scripts, or ask them to edit local files. The bundled deterministic runtime is an implementation detail you invoke through Harness.
+This is a Harness-native workflow. The operator uses the skill chip, chat actions, and the review page only. Do not show Python or terminal instructions, ask the operator to run scripts, or ask them to edit local files. The bundled deterministic runtime is an implementation detail you invoke through Harness.
 
-For the end-user walkthrough, read [README.md](README.md). Use [references/scoring.md](references/scoring.md) for the rubric, [references/release-contract.md](references/release-contract.md) before external writes, and [references/harness-setup.md](references/harness-setup.md) only when the environment check reports a blocker.
+For the end-user walkthrough, read [README.md](README.md). Use [references/scoring.md](references/scoring.md) for the rubric, [references/models.md](references/models.md) for the pinned model contract, [references/watcher.md](references/watcher.md) for the resident watcher, [references/release-contract.md](references/release-contract.md) before external writes, and [references/harness-setup.md](references/harness-setup.md) only when the environment check reports a blocker.
 
 ## Harness actions
 
-The skill exposes five friendly Harness controls. The default skill invocation is **Start / continue review**. There are no separate environment, import, scoring, serving, package, or export actions for the operator to invoke.
+The skill exposes seven friendly Harness controls. The default invocation is **Start / continue review**.
 
 | Control | Friendly command | Also understood as | Result |
 |---|---|---|---|
-| Start review | `$cfp-working-group-review Review this week` | start, begin, kick off, run | Finds new Input CSVs, scores submissions, prepares review pages, and advances to the first human gate. |
-| Continue review | `$cfp-working-group-review Continue` | resume, keep going, next, pick up where we left off | Resumes the same review and stages or delivers packages once every submission is decided. |
-| Status | `$cfp-working-group-review Status` | progress, where are we, what's left | Reports phase, review progress, accepted count, package state, and blockers for every WG. |
-| Fix | `$cfp-working-group-review Fix` | repair, retry safely, something failed, it broke | Diagnoses an interrupted release or missing receipt without creating duplicates. |
+| Start review | `$cfp-working-group-review Review this week` | start, begin, kick off, run | Checks the environment, resolves the model plan, finds new Input CSVs, scores submissions with the pinned scoring model type, prepares review pages, starts the package watcher, and advances to the first human gate. |
+| Finish now | `$cfp-working-group-review Finish` | deliver, complete the packages, process approved packages | Immediately runs the watcher once for every approved package instead of waiting for its next cycle. `Continue` remains an alias. |
+| Watch | `$cfp-working-group-review Watch` | watcher, background, watch packages, resume the watcher | Starts or repairs the resident package watcher and processes any approved package now. |
+| Share review | `$cfp-working-group-review Share review` | sync, shared review, two reviewers, my other device | Configures the private state repository, publishes the current batch, pulls the latest shared manifest and decisions, and reports conflicts. |
+| Status | `$cfp-working-group-review Status` | progress, where are we, what's left | Reports phase, review progress, accepted count, package state, watcher state, and blockers for every WG. |
+| Fix | `$cfp-working-group-review Fix` | repair, retry safely, something failed, it broke | Diagnoses an interrupted release, missing receipt, stale generation request, or stopped watcher without creating duplicates. |
 | Start over | `$cfp-working-group-review Start over` | new batch, fresh review, replace this week | Archives the current local working copy and deliberately begins again from the current Input CSV. Use only after reconciling any Docs already created. |
+| Help | `$cfp-working-group-review Help` | menu, what can you do | Opens a short menu of these controls and the next useful action. |
 
-`$cfp-working-group-review Help` opens a short menu of these controls and points to the next useful action. Short commands are case-insensitive and do not require punctuation.
-
-Use **Start review** or **Continue** according to where the week stands. Both enter the same resumable workflow, and the skill determines the safe phase automatically.
+Short commands are case-insensitive and do not require punctuation. **Start review** and **Finish** both enter the same resumable workflow and determine the safe phase automatically.
 
 Do not ask the operator to choose a working group unless they ask to limit the run. The normal action covers all five WGs.
 
 ## Start / continue behavior
 
-Use the bundled runtime to determine and execute the next safe phase. The action is idempotent and may be repeated as review and approvals advance.
+1. Check the Harness environment first. Stop before any external write if Google Drive, Teams, or the required model types are missing.
+2. Resolve the scoring and formatting model types against the live capability catalog. Record the exact plan before any scoring. See **Model consistency**.
+3. Scan the five named Input folders for new CSV hashes and read new files through the Drive connector (see **Source access**). Store one new CSV per WG in private local state.
+4. If no new CSV exists, leave that WG alone and continue based on its existing phase.
+5. Compare the complete rows in the latest CSV with submissions already covered by an archived review batch. Match on submission ID plus submitter name, or on the exact proposal text, so a cumulative export only surfaces genuinely new rows. Record the skipped rows as `already reviewed in a prior batch`; an archive with no review notice or decision is marked unreviewed and never suppresses a new row.
+6. For a WG that needs scoring, create the five-criterion scoring template for the new rows only, record the model plan, and score them according to [references/scoring.md](references/scoring.md). Write the completed scores privately.
+7. Validate every score. Then render one review page per WG for the new rows and advance each WG to `awaiting_review`. If every row was already reviewed, report `no_new` and build no page.
+8. Serve all prepared review pages from one local review server with a distinct token per WG, and start or refresh the resident package watcher.
+9. Present the WG names, new-submission counts, skipped counts, exact Teams messages, manifest hashes, and model plan. Request the review-message approval, send only after it is recorded, and record the returned message IDs.
+10. During review, make no Docs. Wait for Mila's binary decisions. She generates the package from the bottom of the review page when every submission is decided.
+11. The review page stages only accepted submissions and records the one package approval against the exact manifest hash. The resident watcher executes only that approved manifest: it creates each Doc, records every receipt, sends the one package Teams message, and records its ID.
 
-1. Check the Harness environment first. Stop before any external write if Google Drive or Teams access is missing.
-2. Scan the five named Input folders for new CSV hashes and read new files through the Drive connector (see **Source access**). Store one new CSV per WG in private local state.
-3. If no new CSV exists, leave that WG alone and continue based on its existing phase.
-4. For a WG that needs scoring, create the five-criterion scoring template and score every complete submission according to [references/scoring.md](references/scoring.md). Write the completed scores privately.
-5. Validate every score. Then render one review page per WG and advance each WG to `awaiting_review`.
-6. Serve all prepared review pages from one local review server with a distinct token per WG.
-7. Present the WG names, submission counts, exact Teams messages, and manifest hashes. Request the review-message approval, send only after it is recorded, and record the returned message IDs.
-8. During review, make no Docs and stage no package. Wait for Mila's binary decisions.
-9. When every submission in a WG is reviewed, stage the package automatically. If no submission was accepted, mark the WG `no_action` and stop: no Doc, no package Teams message, and no package approval.
-10. For a non-empty package, request one approval bound to the exact manifest hash. Create only accepted Docs, record every Doc receipt, then send and record the one package message.
+The review gate is asynchronous. The watcher runs on its own schedule, so the operator does not return to chat to start a package.
 
-The review gate is asynchronous. The skill cannot create Docs until Mila has reviewed the submissions; after she finishes, **Continue** resumes the workflow.
+## Model consistency
+
+All users must score and format with the same model types. Never choose a model ad hoc and never score in the main conversation model.
+
+- The scoring role uses the `reasoning-high` model type. Its required default and any registered high-reasoning equivalents are defined only in the model registry and resolved in fixed order. Use an equivalent only when the required default is unavailable.
+- The formatting role uses the `flash` model type. Its required default is the only registered flash binding. If it is unavailable, stop as **Blocked**.
+- Resolve both roles from the live capability catalog and record the plan in the private scoring record before scoring. The plan includes the rubric version, prompt versions, concrete provider/model bindings, and a plan hash.
+- Score each WG in one delegated child task whose target is exactly the resolved scoring binding. Produce title and subtitle text in a separate delegated child task whose target is exactly the resolved formatting binding. Do not let either child choose another model or inherit the parent's model.
+- Validate and merge the child outputs in the parent. The runtime rejects a scoring record with no plan, an unregistered binding, a rubric mismatch, or a plan that differs from the batch.
+- Never edit a recorded plan to make a batch pass. A changed plan requires a deliberate new batch, and every user sees the resolved plan in Status and in each approved Doc.
+
+Concrete model IDs live only in the bundled model registry and [references/models.md](references/models.md). Skill prompts refer to the model types, not literal model names.
+
+The skill does not keep a shared score-only cache keyed by CSV hash plus plan hash. Each batch keeps its own private scoring record and plan metadata.
+
+## Package watcher
+
+The watcher is a dedicated Harness agent thread with normal Google and Teams connector access, plus a recurring schedule. It is not a shell daemon and never handles OAuth tokens directly.
+
+1. Start one watcher thread for the review cycle with the prompt in [references/watcher.md](references/watcher.md).
+2. In that thread, create a recurring Harness scheduled task every 60 seconds, bound to the watcher thread, using the same watcher prompt. Record the watcher thread and schedule IDs through the bundled watcher registration.
+3. The watcher scans for package approvals recorded by the review page. It claims one package at a time, executes only the authorized release envelope, creates the Google Docs, records each Doc, sends the package notice, and marks the watch complete.
+4. A page approval also attempts an immediate best-effort wake of the watcher thread. If the wake cannot be delivered, the next scheduled cycle picks up the same approved package.
+5. Stop and delete the watcher schedule after every WG is complete or `no_action`.
+
+The watcher must never create a Doc without a matching page approval, never send the package notice before every Doc receipt exists, and never create a second Doc for a submission that already has a receipt. It may resume a failed package from its recorded receipts.
 
 ## UI-only operating rules
 
-- The skill chip is the control surface. Never tell the user to open a terminal, run Python, paste an instruction to execute locally, or manage state files.
+- The skill chip, chat, and review page are the control surface. Never tell the user to open a terminal, run Python, paste an instruction to execute locally, or manage state files.
 - Use Google and Teams connector tools for external reads and writes. Use the bundled runtime for deterministic parsing, scoring validation, rendering, approvals, and receipts.
 - Do not expose local paths, script names, hashes as homework, or raw JSON unless the operator asks for audit detail.
-- Show concise UI-friendly summaries: WG, phase, submission count, awaiting count, accepted count, destination, and the next action.
-- Keep the five WGs separate. Each has its own CSV, scores, review token, decisions, package, and Teams message.
+- Show concise UI-friendly summaries: WG, phase, submission count, awaiting count, accepted count, destination, watcher state, and the next action.
+- Keep the five WGs separate. Each has its own CSV, scores, review token, decisions, package, watcher claim, and Teams message.
 - Use the built-in workspace map. It contains all ten Drive folder IDs and Mila's verified 1:1 chat. Never ask for folder IDs or chat IDs.
 - Score every submission before review. Use five criteria, 0-2 each, for 10 points. `total >= 5` is AI Accept; below `5` is AI Reject. The reviewer never edits scores.
 - Always keep the automatic `Manual review:` flags for a missing or non-UC Work Email, a provided non-UC Contact Email, a Student/Alumni role, or any criterion scored `0`. These flags do not change the AI total or the AI recommendation. They must remain visible in the review page and the package Doc.
 - A submission enters a package only when Mila selects Accept. Reject means no Doc, regardless of the AI score.
-- Make exactly one business approval request per external stage, bound to the exact manifest hash and action envelope.
+- The one package approval is recorded by the review page and bound to the exact manifest hash and decisions hash. Do not ask for a second package approval in chat.
 - The release authorization check is not an external write. Execute only its returned actions.
-- Never create a decision CSV or ask the reviewer to manipulate files. The reviewer only selects Reject or Accept and may add a note.
+- Never create a decision CSV or ask the reviewer to manipulate files. The reviewer only selects Reject or Accept, may add a note, and uses the bottom Generate control when every submission is decided.
 - Keep review tokens, decisions, proposals, and submitter details private. Private local state never belongs in the shared Drive folder.
+
+## Shared review across devices
+
+Two reviewers can work one batch from separate devices through a private git state repository. The public skill repository contains code only; review state contains submitter data and must never be committed there. Use a separate private repository and follow [references/shared-review.md](references/shared-review.md).
+
+- The first device prepares the batch and publishes the exact review manifest. The other device pulls and adopts that batch instead of preparing a second one.
+- Each device verifies the review manifest hash and the batch fingerprint before serving the page.
+- Decisions merge per submission. The newest decision wins, and divergent decisions within ten minutes become a visible conflict that blocks package generation on every device until resolved.
+- Package approvals and Doc receipts are shared, so either device can generate, approve, or reconcile without creating a second package.
+- Each device serves its own local page. Share the link for the device that reviewer is using; a `review.localhost` URL does not cross machines.
 
 ## Source access
 
@@ -69,14 +106,14 @@ Read submissions only through the Google Drive connector. This applies to every 
 - Never retype, summarize, or reconstruct CSV payloads by hand. The bytes must come from the connector into the bundled runtime, unchanged.
 - `googleworkspace_drive_content_get` returns file content base64-encoded. Decode it with the bundled runtime, write the decoded bytes to the WG inbox in private local state, then verify before intake: the decoded length matches the item's reported `size`, and the bytes decode as UTF-8 with a cp1252 fallback for older Excel exports. Stop and report a mismatch instead of importing a truncated or garbled file.
 - Compare the SHA-256 of the decoded file against the batch fingerprint, so an unchanged CSV is never re-scored and a changed CSV in an open review blocks the run as described in **Recovery**.
-- If Drive content read is unavailable or denied, report a **Blocked** environment and stop before any external write. Do not substitute a browser read or a manual file exchange.
+- If Drive content read is unavailable or denied, report a **Blocked** environment and stop before any external write.
 - Folder IDs and names come from the built-in workspace map. Never ask the operator for an ID, a share link, or a file path.
 
 ## Review page
 
-The reviewer clicks the Teams link and sees one WG per page. The page shows the AI triage, five criterion scores and rationales, fit summary, flags, and full proposal. Buttons start neutral and change to red or green only after the server confirms a saved decision.
+The reviewer clicks the Teams link and sees one WG per page. The page shows the AI triage, five criterion scores and rationales, fit summary, flags, and full proposal.
 
-Every decision is one of:
+Decisions:
 
 | AI recommendation | Reviewer decision | Recorded result |
 |---|---|---|
@@ -87,16 +124,22 @@ Every decision is one of:
 
 The optional note is the reviewer's explanation, especially for an override.
 
+At the bottom of the page, **Generate submission documents** becomes available only when every submission is decided. It stages only accepted submissions and shows the exact accepted count, destination Output folder, and manifest hash. The reviewer confirms with **Create N documents**. That click records the one package approval. Decisions lock at that point; **Cancel** before approval clears the staged package and unlocks them.
+
+If no submission was accepted, the control reads **Complete with no documents**. It closes the WG as `no_action` without creating a Doc, sending a package message, or asking for approval.
+
 ## Package delivery
 
-For a non-empty package, search the exact Output folder and exact Doc title before creation. If an identical Doc already exists without a receipt, record it instead of creating a duplicate. Otherwise create one native Google Doc from the approved HTML, record its ID and URL, and continue until the release envelope has no pending Docs. Send the package Teams message only after every expected Doc receipt exists.
+For a non-empty approved package, the watcher searches the exact Output folder and exact Doc title before creation. If an identical Doc already exists without a receipt, it records it instead of creating a duplicate. Otherwise it creates one native Google Doc from the approved HTML, records its ID and URL, and continues until the release envelope has no pending Docs. It sends the package Teams message only after every expected Doc receipt exists.
 
 An all-rejected WG is complete as soon as it becomes `no_action`. Do not create an output folder item, send a package message, or ask for package approval.
 
 ## Recovery
 
+- If the watcher is stopped, start it again with **Watch**; it resumes from recorded claims and receipts.
 - If a release is interrupted, search by exact title and reconcile receipts before retrying. Do not create a duplicate.
 - If a Teams send succeeds but recording fails, inspect the destination chat and record the real message ID; do not resend.
+- If an unapproved generation request is stale, cancel it from the review page or use **Fix** to clear it before changing a decision.
 - A changed CSV in an open review blocks the run. Offer to finish the review or deliberately start a new batch.
-- Re-running the same action with unchanged input is deterministic and preserves review tokens and decisions.
+- Re-running the same action with unchanged input is deterministic and preserves review tokens, decisions, approvals, and receipts.
 - Never use Drive trash as the first response to a failed Doc creation.

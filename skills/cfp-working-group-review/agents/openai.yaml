@@ -1,4 +1,4 @@
 interface:
   display_name: "CFP Working Group Review"
-  short_description: "Review this week's CFP submissions"
-  default_prompt: "Use $cfp-working-group-review to run this week's review in Harness, from Input CSVs through approved Output Docs, with no terminal steps."
+  short_description: "Score CFP submissions and deliver approved Docs"
+  default_prompt: "Use $cfp-working-group-review to run this week's review in Harness with pinned scoring and formatting model types, page-based document generation, a resident package watcher, and no terminal steps."

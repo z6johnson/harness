@@ -6,6 +6,8 @@ from __future__ import annotations
 import csv
 import http.client
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,12 +20,17 @@ SCRIPTS = SKILL_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from cfp_data import load_json, load_submissions, manual_review_flags, validate_scores, write_json_atomic  # noqa: E402
+import cfp_sync  # noqa: E402
+from model_contract import DEFAULT_CAPABILITIES, default_plan, resolve_plan  # noqa: E402
+from cfp_watch import claim, mark_done, scan  # noqa: E402
 from review_web import render_review_page  # noqa: E402
 from cfp_review import (  # noqa: E402
     approve,
+    clear_generate,
     init_config,
     prepare_package,
     prepare_review,
+    record_model_plan,
     record_doc,
     record_message,
     release,
@@ -72,6 +79,19 @@ def score_entry(submission_id: str, title: str, scores: list[int]) -> dict:
         ],
         "fit": "A concise fit summary for the test package.",
         "flags": ["Test limitation is visible"] if scores[2] < 2 else [],
+    }
+
+
+def planned_scores(entries: list[dict]) -> dict:
+    plan = default_plan()
+    return {
+        "_meta": {
+            "model_plan": plan,
+            "model_plan_hash": plan["plan_hash"],
+            "rubric_version": plan["rubric_version"],
+            "prompt_versions": plan["prompt_versions"],
+        },
+        "submissions": entries,
     }
 
 
@@ -139,13 +159,13 @@ class WorkflowTest(unittest.TestCase):
         self.scores_path = wg_dir(self.home, "wg1") / "scores.json"
         write_json_atomic(
             self.scores_path,
-            {
-                "submissions": [
+            planned_scores(
+                [
                     score_entry("S1", "Strong test proposal", [2, 2, 2, 2, 2]),
                     score_entry("S2", "Thin test proposal", [0, 0, 0, 0, 1]),
                     score_entry("S3", "Modest test proposal", [1, 1, 1, 1, 1]),
                 ]
-            },
+            ),
         )
         self.manifest = prepare_review(self.home, "wg1", self.csv_path, self.scores_path, False)
         self.batch = load_json(wg_dir(self.home, "wg1") / "batch.json", {})
@@ -170,10 +190,37 @@ class WorkflowTest(unittest.TestCase):
         approve(self.home, "wg1", "package", manifest["manifest_hash"], "Zach", "")
         return manifest
 
+    def review_app(self) -> ReviewApplication:
+        return ReviewApplication(
+            "wg1",
+            wg_dir(self.home, "wg1"),
+            self.batch["review_token"],
+            self.batch["batch_fingerprint"],
+            self.batch["submissions"],
+            SKILL_ROOT / "assets" / "review.css",
+            output_label="Output/WG1. AI and Health",
+            folder_url="https://drive.google.com/drive/folders/output-folder-01-abcdefghij",
+            stage_package=lambda: prepare_package(self.home, "wg1"),
+            approve_package=lambda manifest_hash, approved_by, note: approve(
+                self.home, "wg1", "package", manifest_hash, approved_by, note
+            ),
+            clear_package=lambda: clear_generate(self.home, "wg1"),
+        )
+
     def test_review_page_is_neutral_and_has_no_reviewer_name(self) -> None:
         page = (wg_dir(self.home, "wg1") / "review.html").read_text(encoding="utf-8")
         self.assertNotIn("Mila's review", page)
         self.assertNotIn("Local file", page)
+
+    def test_live_page_keeps_skipped_rows_visible(self) -> None:
+        app = self.review_app()
+        app.excluded = [{"row": "", "id": "S9", "reason": "already reviewed in a prior batch"}]
+
+        page = app.page()
+
+        self.assertIn("Not included from this CSV export.", page)
+        self.assertIn("Submission (ID S9): already reviewed in a prior batch", page)
+
         self.assertIn('name="viewport"', page)
         self.assertEqual(page.count('aria-pressed="false"'), 6)
         self.assertIn('data-choice="accept"', page)
@@ -263,7 +310,7 @@ class WorkflowTest(unittest.TestCase):
             "contact_email": "",
             "role": "Faculty",
         }
-        scored = validate_scores([submission], {"submissions": [score_entry("Z1", "Zero-led proposal", [2, 2, 0, 2, 2])]})["Z1"]
+        scored = validate_scores([submission], planned_scores([score_entry("Z1", "Zero-led proposal", [2, 2, 0, 2, 2])]))["Z1"]
 
         self.assertEqual(scored["total"], 8)
         self.assertEqual(scored["ai"], "accept")
@@ -298,7 +345,7 @@ class WorkflowTest(unittest.TestCase):
                 entry = score_entry("Z1", "Zero-led proposal", scores)
                 expected = f"Manual review: Zero on {criterion} ({label})."
                 entry["flags"] = [expected]
-                scored = validate_scores([submission], {"submissions": [entry]})["Z1"]
+                scored = validate_scores([submission], planned_scores([entry]))["Z1"]
 
                 self.assertEqual([flag for flag in scored["flags"] if "Zero on" in flag], [expected])
                 self.assertEqual(scored["total"], 8)
@@ -347,6 +394,146 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("Not included from this CSV export.", page)
         self.assertIn("submitter name missing", page)
 
+    def test_prior_reviewed_rows_are_skipped_from_the_review_batch(self) -> None:
+        history = wg_dir(self.home, "wg1") / "history" / "20261201T000000Z-test"
+        history.mkdir(parents=True)
+        shutil.copy2(wg_dir(self.home, "wg1") / "batch.json", history / "batch.json")
+
+        with self.csv_path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        new_row = dict(rows[0])
+        new_row.update(
+            {
+                "ID": "S4",
+                "Proposal Submission, Required: Full Name": "Dee Example",
+                "Work Email": "dee@ucsd.edu",
+                "Survey (Optional): Contact Email": "dee@ucsd.edu",
+                "Proposal Submission: Share your proposal. (600 words max)": "Problem\nA genuinely new proposal with evidence and a clear limit.",
+            }
+        )
+        with self.csv_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows([*rows, new_row])
+        write_json_atomic(
+            self.scores_path,
+            planned_scores(
+                [
+                    score_entry("S1", "Strong test proposal", [2, 2, 2, 2, 2]),
+                    score_entry("S2", "Thin test proposal", [0, 0, 0, 0, 1]),
+                    score_entry("S3", "Modest test proposal", [1, 1, 1, 1, 1]),
+                    score_entry("S4", "New test proposal", [2, 2, 1, 2, 2]),
+                ]
+            ),
+        )
+
+        manifest = prepare_review(self.home, "wg1", self.csv_path, self.scores_path, False)
+        batch = load_json(wg_dir(self.home, "wg1") / "batch.json", {})
+
+        self.assertEqual([item["id"] for item in batch["submissions"]], ["S4"])
+        self.assertEqual([item["id"] for item in batch["carried_over"]], ["S1", "S2", "S3"])
+        self.assertTrue(list((wg_dir(self.home, "wg1") / "history").glob("*/unreviewed.json")))
+        self.assertIn("1 new submissions", manifest["teams"]["message"])
+        self.assertIn("3 previously reviewed submissions were skipped", manifest["teams"]["message"])
+        page = (wg_dir(self.home, "wg1") / "review.html").read_text(encoding="utf-8")
+        self.assertIn("already reviewed in a prior batch", page)
+
+    def make_state_remote(self) -> Path:
+        base = Path(self.temp.name)
+        seed = base / "state-seed"
+        seed.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+        (seed / "README.md").write_text("# CFP review state\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(seed),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "Initial state",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        remote = base / "state.git"
+        subprocess.run(["git", "clone", "--bare", str(seed), str(remote)], check=True, capture_output=True)
+        return remote
+
+    def test_shared_batch_is_adopted_and_decisions_propagate(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        published = cfp_sync.publish(self.home, "Publish initial batch")
+        self.assertTrue(published["ok"], published)
+
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(second_home, str(remote), "Mila", "main", str(second_home / "shared"))
+        shared = cfp_sync.adopt_batch(second_home, "wg1", self.csv_path)
+
+        self.assertIsNotNone(shared)
+        self.assertEqual(shared["manifest_hash"], self.manifest["manifest_hash"])
+        second_batch = load_json(wg_dir(second_home, "wg1") / "batch.json", {})
+        self.assertEqual(second_batch["batch_fingerprint"], self.batch["batch_fingerprint"])
+
+        store = DecisionStore(wg_dir(second_home, "wg1"))
+        store.update(
+            {
+                "submission_id": "S1",
+                "decision": "accept",
+                "note": "Reviewed on the second device",
+                "batch_fingerprint": second_batch["batch_fingerprint"],
+            }
+        )
+        self.assertTrue(cfp_sync.publish(second_home, "Second-device decision")["ok"])
+        self.assertTrue(cfp_sync.pull(self.home)["ok"])
+        decisions = load_json(wg_dir(self.home, "wg1") / "decisions.json", {})
+        self.assertEqual(decisions["S1"]["decision"], "accept")
+        self.assertEqual(decisions["S1"]["note"], "Reviewed on the second device")
+
+    def test_divergent_shared_decisions_are_blocked_as_a_conflict(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        self.assertTrue(cfp_sync.publish(self.home, "Publish initial batch")["ok"])
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(second_home, str(remote), "Mila", "main", str(second_home / "shared"))
+        self.assertIsNotNone(cfp_sync.adopt_batch(second_home, "wg1", self.csv_path))
+
+        first_store = DecisionStore(wg_dir(self.home, "wg1"))
+        first_store.update(
+            {
+                "submission_id": "S1",
+                "decision": "accept",
+                "note": "",
+                "batch_fingerprint": self.batch["batch_fingerprint"],
+            }
+        )
+        self.assertTrue(cfp_sync.publish(self.home, "First decision")["ok"])
+
+        second_store = DecisionStore(wg_dir(second_home, "wg1"))
+        cfp_sync.pull(second_home)
+        second_store.update(
+            {
+                "submission_id": "S1",
+                "decision": "reject",
+                "note": "",
+                "batch_fingerprint": self.batch["batch_fingerprint"],
+            }
+        )
+        self.assertTrue(cfp_sync.publish(second_home, "Second decision")["ok"])
+        self.assertTrue(cfp_sync.pull(self.home)["ok"])
+
+        conflicts = cfp_sync.read_conflicts(self.home, "wg1")
+        self.assertTrue(any(item.get("submission_id") == "S1" for item in conflicts))
+        with self.assertRaises(ValueError):
+            prepare_package(self.home, "wg1")
+
     def test_user_facing_skill_surface_uses_only_harness_actions(self) -> None:
         docs = [
             SKILL_ROOT / "SKILL.md",
@@ -376,7 +563,8 @@ class WorkflowTest(unittest.TestCase):
 
         for prompt in (
             "$cfp-working-group-review Review this week",
-            "$cfp-working-group-review Continue",
+            "$cfp-working-group-review Finish",
+            "$cfp-working-group-review Watch",
             "$cfp-working-group-review Status",
             "$cfp-working-group-review Fix",
             "$cfp-working-group-review Start over",
@@ -461,7 +649,8 @@ class WorkflowTest(unittest.TestCase):
                     "batch_fingerprint": self.batch["batch_fingerprint"],
                 }
             )
-        manifest = prepare_package(self.home, "wg1")
+        self.review_app().generate()
+        manifest = load_json(wg_dir(self.home, "wg1") / "package" / "manifest.json", {})
         self.assertTrue(manifest["no_action"])
         self.assertEqual(manifest["documents"], [])
         self.assertEqual(manifest["actions"], [])
@@ -478,8 +667,15 @@ class WorkflowTest(unittest.TestCase):
         self.decide_all()
         report = run_week(self.home, ["wg1"], False)
         state = report["working_groups"]["wg1"]
-        self.assertEqual(state["phase"], "ready_for_package")
+        self.assertEqual(state["phase"], "ready_to_generate")
         self.assertEqual(state["accepted_submission_count"], 2)
+        app = self.review_app()
+        generated = app.generate()
+        self.assertEqual(generated["phase"], "requested")
+        approved = app.approve(generated["manifest_hash"], "Reviewer (review page)", "Approved in the review page.")
+        self.assertEqual(approved["phase"], "approved")
+        state = run_week(self.home, ["wg1"], False)["working_groups"]["wg1"]
+        self.assertEqual(state["phase"], "package_approved")
 
     def test_release_requires_exact_approval_and_stale_hash_fails(self) -> None:
         self.decide_all()
@@ -589,6 +785,55 @@ class WorkflowTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_review_http_generate_and_approve(self) -> None:
+        self.decide_all()
+        app = self.review_app()
+        try:
+            server = ReviewHTTPServer(("127.0.0.1", 0), app)
+        except PermissionError:
+            self.skipTest("The current sandbox does not allow binding a local test server.")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                f"/r/{self.batch['review_token']}/api/generate",
+                body=json.dumps({"batch_fingerprint": self.batch["batch_fingerprint"]}),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            self.assertEqual(response.status, 200, payload)
+            self.assertEqual(payload["package"]["phase"], "requested")
+            manifest_hash = payload["package"]["manifest_hash"]
+            conn.request(
+                "POST",
+                f"/r/{self.batch['review_token']}/api/package-approve",
+                body=json.dumps(
+                    {
+                        "batch_fingerprint": self.batch["batch_fingerprint"],
+                        "manifest_hash": manifest_hash,
+                    }
+                ),
+                headers={"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            payload = json.loads(response.read())
+            self.assertEqual(response.status, 200, payload)
+            self.assertEqual(payload["package"]["phase"], "approved")
+            conn.request("GET", f"/r/{self.batch['review_token']}/api/package-state")
+            response = conn.getresponse()
+            state = json.loads(response.read())["package"]
+            self.assertEqual(state["phase"], "approved")
+            self.assertTrue(state["locked"])
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_review_hub_routes_each_working_group_by_token(self) -> None:
         app = ReviewApplication(
             "wg1",
@@ -610,6 +855,195 @@ class WorkflowTest(unittest.TestCase):
         self.assertIs(hub.app_for_token(self.batch["review_token"]), app)
         self.assertIs(hub.app_for_token("second-token"), second)
         self.assertIsNone(hub.app_for_token("wrong-token"))
+
+    def test_page_generation_requires_every_review(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Every submission must be reviewed"):
+            self.review_app().generate()
+
+    def test_page_generation_stages_locks_and_cancels(self) -> None:
+        self.decide_all()
+        app = self.review_app()
+        generated = app.generate()
+        self.assertEqual(generated["phase"], "requested")
+        self.assertEqual(generated["accepted"], 2)
+        self.assertTrue(generated["locked"])
+        with self.assertRaises(PermissionError):
+            DecisionStore(wg_dir(self.home, "wg1")).update(
+                {
+                    "submission_id": "S1",
+                    "decision": "reject",
+                    "note": "",
+                    "batch_fingerprint": self.batch["batch_fingerprint"],
+                }
+            )
+        cancelled = app.cancel()
+        self.assertEqual(cancelled["phase"], "ready")
+        self.assertFalse(cancelled["locked"])
+        DecisionStore(wg_dir(self.home, "wg1")).update(
+            {
+                "submission_id": "S1",
+                "decision": "reject",
+                "note": "",
+                "batch_fingerprint": self.batch["batch_fingerprint"],
+            }
+        )
+
+    def test_page_approval_is_bound_to_the_prepared_manifest(self) -> None:
+        self.decide_all()
+        app = self.review_app()
+        generated = app.generate()
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            app.approve("0" * 64, "Reviewer (review page)", "")
+        approved = app.approve(generated["manifest_hash"], "Reviewer (review page)", "Approved in the review page.")
+        self.assertEqual(approved["phase"], "approved")
+        approval = load_json(wg_dir(self.home, "wg1") / "package" / "approval.json", {})
+        self.assertEqual(approval["manifest_hash"], generated["manifest_hash"])
+        self.assertEqual(approval["approved_by"], "Reviewer (review page)")
+
+    def test_page_generation_supports_no_action(self) -> None:
+        store = DecisionStore(wg_dir(self.home, "wg1"))
+        for sid in ("S1", "S2", "S3"):
+            store.update(
+                {
+                    "submission_id": sid,
+                    "decision": "reject",
+                    "note": "",
+                    "batch_fingerprint": self.batch["batch_fingerprint"],
+                }
+            )
+        generated = self.review_app().generate()
+        self.assertEqual(generated["phase"], "no_action")
+        self.assertTrue(generated["no_action"])
+        self.assertFalse((wg_dir(self.home, "wg1") / "package" / "approval.json").exists())
+
+    def test_review_page_has_package_generation_bar(self) -> None:
+        page = self.review_app().page()
+        self.assertIn('id="packageBar"', page)
+        self.assertIn('id="generateButton"', page)
+        self.assertIn("Generate submission documents", page)
+        self.assertIn("Output/WG1. AI and Health", page)
+        self.assertIn('id="package-data"', page)
+
+    def test_model_plan_pins_scoring_and_formatting_types(self) -> None:
+        plan = default_plan()
+        self.assertEqual(plan["roles"]["scoring"]["model"], "api-glm-5.3")
+        self.assertEqual(plan["roles"]["scoring"]["options"], {"reasoningEffort": "high"})
+        self.assertEqual(plan["roles"]["formatting"]["model"], "api-glm-5.3-flash")
+        self.assertFalse(plan["roles"]["scoring"]["equivalent"])
+        self.assertFalse(plan["roles"]["formatting"]["equivalent"])
+
+    def test_model_plan_uses_registered_equivalent_only_when_needed(self) -> None:
+        capabilities = {
+            "providers": [
+                {
+                    "providerInstanceId": "codex_frontier",
+                    "models": [
+                        {
+                            "id": "gpt-6.1-sol",
+                            "options": [
+                                {
+                                    "id": "reasoningEffort",
+                                    "values": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "providerInstanceId": "codex",
+                    "models": [
+                        {
+                            "id": "api-glm-5.3-flash",
+                            "options": [{"id": "reasoningEffort", "values": ["low", "high", "xhigh"]}],
+                        }
+                    ],
+                },
+            ]
+        }
+        plan = resolve_plan(capabilities)
+        self.assertEqual(plan["roles"]["scoring"]["model"], "gpt-6.1-sol")
+        self.assertTrue(plan["roles"]["scoring"]["equivalent"])
+        self.assertEqual(plan["roles"]["formatting"]["model"], "api-glm-5.3-flash")
+
+    def test_model_plan_blocks_when_a_required_type_is_missing(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            resolve_plan({"providers": []})
+
+    def test_scores_require_a_recorded_model_plan(self) -> None:
+        raw = {"submissions": [score_entry("S1", "No plan", [1, 1, 1, 1, 1])]}
+        with self.assertRaisesRegex(ValueError, "no _meta model plan"):
+            validate_scores([{"id": "S1", "name": "A", "email": "a@ucsd.edu", "contact_email": "", "role": "Faculty"}], raw)
+
+    def test_scores_reject_a_different_model_plan(self) -> None:
+        capabilities = {
+            "providers": [
+                {
+                    "providerInstanceId": "codex",
+                    "models": [
+                        {
+                            "id": "api-glm-5.3-flash",
+                            "options": [{"id": "reasoningEffort", "values": ["low", "high", "xhigh"]}],
+                        },
+                    ],
+                },
+                {
+                    "providerInstanceId": "codex_frontier",
+                    "models": [
+                        {
+                            "id": "gpt-6.1-sol",
+                            "options": [
+                                {"id": "reasoningEffort", "values": ["low", "medium", "high", "xhigh", "max", "ultra"]}
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+        other_plan = resolve_plan(capabilities)
+        raw = planned_scores([score_entry("S1", "Plan mismatch", [1, 1, 1, 1, 1])])
+        raw["_meta"]["model_plan"] = other_plan
+        raw["_meta"]["model_plan_hash"] = other_plan["plan_hash"]
+        submission = {"id": "S1", "name": "A", "email": "a@ucsd.edu", "contact_email": "", "role": "Faculty"}
+        self.assertNotEqual(other_plan["plan_hash"], default_plan()["plan_hash"])
+        with self.assertRaisesRegex(ValueError, "different model plan"):
+            validate_scores([submission], raw, expected_plan=default_plan())
+
+    def test_record_model_plan_writes_the_private_score_metadata(self) -> None:
+        metadata = record_model_plan(self.home, "wg1", DEFAULT_CAPABILITIES)
+        self.assertTrue(metadata["ok"])
+        scores = load_json(self.scores_path, {})
+        self.assertEqual(scores["_meta"]["model_plan_hash"], default_plan()["plan_hash"])
+        self.assertEqual(scores["_meta"]["model_plan"], default_plan())
+        self.assertEqual(metadata["delegation_targets"]["scoring"]["model"], "api-glm-5.3")
+
+    def test_watcher_claims_only_one_approved_package_and_waits_for_receipts(self) -> None:
+        self.decide_all()
+        app = self.review_app()
+        generated = app.generate()
+        app.approve(generated["manifest_hash"], "Reviewer (review page)", "Approved in the review page.")
+
+        pending = scan(self.home)
+        self.assertEqual(pending["count"], 1)
+        self.assertEqual(pending["pending"][0]["documents_pending"], 2)
+        self.assertTrue(claim(self.home, "wg1", "watcher-a"))
+        self.assertFalse(claim(self.home, "wg1", "watcher-b"))
+        with self.assertRaisesRegex(ValueError, "still pending"):
+            mark_done(self.home, "wg1", "watcher-a")
+
+        manifest = load_json(wg_dir(self.home, "wg1") / "package" / "manifest.json", {})
+        for document in manifest["documents"]:
+            record_doc(
+                self.home,
+                "wg1",
+                document["submission_id"],
+                f"doc-{document['submission_id']}",
+                f"https://docs.google.com/document/d/doc-{document['submission_id']}",
+                document["doc_title"],
+            )
+        record_message(self.home, "wg1", "package", "message-watcher")
+        mark_done(self.home, "wg1", "watcher-a")
+        self.assertEqual(scan(self.home)["count"], 0)
+        self.assertTrue(status(self.home, "wg1")["working_groups"]["wg1"]["complete"])
 
 
 if __name__ == "__main__":

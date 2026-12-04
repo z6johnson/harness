@@ -4,6 +4,17 @@
 
 Score only the submitted CSV content. Do not browse for outside facts, infer protected traits, or reward polished writing by itself. The AI triage is a screening recommendation, not a final selection decision.
 
+## Required model plan
+
+Scoring and formatting follow the model consistency contract in [models.md](models.md). Before any scoring, resolve the `reasoning-high` scoring type and the `flash` formatting type against the live Harness capability catalog and record the exact plan plus plan hash in the private scoring record.
+
+- Score in one delegated child task whose target is exactly the resolved scoring binding. Do not score in the main conversation model and do not let the child inherit or choose a model.
+- Produce titles and subtitles in a separate delegated child task whose target is exactly the resolved formatting binding.
+- Use a scoring equivalent only when the registered required default is unavailable, in the fixed order in the registry.
+- Stop as **Blocked** if the required flash type is unavailable.
+
+The runtime rejects a scoring record with a missing plan, a mismatched rubric or prompt version, an unregistered binding, an invalid plan hash, or a plan that differs from the prepared batch. Never edit a recorded plan to make a batch pass. A changed plan requires a deliberate new batch.
+
 ## Five criteria
 
 Score every criterion `0`, `1`, or `2`. The maximum is 10. A total of 5 or more is an AI Accept; 1-4 is an AI Reject. A total of 0 is a clear reject.
@@ -50,7 +61,7 @@ A zero is an absence, not a low score, so a submission can total 5 or more on it
 
 ## Scoring record
 
-The **Review this week** control creates a private scoring record with a `submissions` list when scoring is needed. Complete it through the bundled runtime. Never ask the operator to open, edit, or export a scoring file. Keep the submission IDs and proposal text intact. Each scored submission uses this shape:
+The **Review this week** control creates a private scoring record with a `submissions` list when scoring is needed. Complete it through the bundled runtime. Never ask the operator to open, edit, or export a scoring file. Keep the submission IDs and proposal text intact. The record also carries `_meta` with the resolved `model_plan`, its `model_plan_hash`, the rubric version, and both prompt versions. Each scored submission uses this shape:
 
 - `title`: a short session title, no more than 140 characters.
 - `subtitle`: one line that explains the session's angle.
@@ -81,8 +92,8 @@ Example entry:
 
 The reviewer is validating the AI triage, not rescoring it.
 
-- Accept includes the submission in the Friday package.
-- Reject excludes the submission from the Friday package.
+- Accept includes the submission in the package generated from the bottom of the review page.
+- Reject excludes the submission from that package.
 - If the decision matches the AI recommendation, record `Agrees with AI`.
 - If it differs, record `Overrides AI`. A Reject can override an AI Accept; an Accept can override an AI Reject.
 

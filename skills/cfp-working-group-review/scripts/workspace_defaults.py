@@ -44,6 +44,13 @@ WORKSPACE_DEFAULTS: dict[str, Any] = {
         "operator_chat_id": ZACH_SELF_CHAT_ID,
         "operator_recipient": "Zach",
     },
+    "sync": {
+        "enabled": False,
+        "remote": "",
+        "branch": "main",
+        "checkout": "~/.cfp-working-group-review/shared",
+        "reviewer": "",
+    },
     "working_groups": {
         key: {
             "code": meta["code"],

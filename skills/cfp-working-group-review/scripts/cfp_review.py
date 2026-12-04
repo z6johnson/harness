@@ -25,6 +25,7 @@ from cfp_data import (
     review_progress,
     review_record_complete,
     score_template,
+    score_meta,
     sha256_text,
     utc_now,
     validate_scores,
@@ -33,12 +34,26 @@ from cfp_data import (
     write_text_atomic,
 )
 from harness_check import print_report, run_checks
+from model_contract import ModelContractError, delegation_target, resolve_plan
 from review_web import ReviewApplication, ReviewHub, render_review_page, serve
 from workspace_defaults import default_config, load_effective_config
+import cfp_sync
 
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOME = Path(os.environ.get("CFP_REVIEW_HOME", "~/.cfp-working-group-review")).expanduser()
+
+
+def _publish_state(home: Path, message: str) -> None:
+    """Publish shared state when configured; local review always wins over sync failure."""
+
+    try:
+        if cfp_sync.enabled(home):
+            result = cfp_sync.publish(home, message)
+            if not result.get("ok"):
+                print(f"Shared sync warning: {result.get('error', 'publish failed')}", file=sys.stderr)
+    except Exception as exc:
+        print(f"Shared sync warning: {exc}", file=sys.stderr)
 
 
 def _now_slug() -> str:
@@ -97,7 +112,68 @@ def default_scores(home: Path, wg: str) -> Path:
     return wg_dir(home, wg) / "scores.json"
 
 
-def _batch_fingerprint(csv_hash: str, submissions: list[dict[str, Any]]) -> str:
+def record_model_plan(home: Path, wg: str, capabilities: Any) -> dict[str, Any]:
+    """Resolve the pinned model types against a live catalog and record them."""
+
+    try:
+        plan = resolve_plan(capabilities)
+    except ModelContractError as exc:
+        raise ValueError(str(exc)) from exc
+    scores_path = default_scores(home, wg)
+    raw_scores = load_json(scores_path, None)
+    if raw_scores is None:
+        csv_path = default_csv(home, wg)
+        submissions, _, _ = load_new_submissions(home, wg, csv_path)
+        raw_scores = score_template(submissions, wg)
+    if not isinstance(raw_scores, dict):
+        raise ValueError("The scoring record must be an object.")
+    raw_scores["_meta"] = {
+        "model_plan": plan,
+        "model_plan_hash": plan["plan_hash"],
+        "rubric_version": plan["rubric_version"],
+        "prompt_versions": plan["prompt_versions"],
+    }
+    write_json_atomic(scores_path, raw_scores)
+    return {
+        "ok": True,
+        "working_group": wg,
+        "model_plan": plan,
+        "delegation_targets": {
+            "scoring": delegation_target(plan, "scoring"),
+            "formatting": delegation_target(plan, "formatting"),
+        },
+        "next": "Delegate scoring and formatting to these exact targets, then complete the scoring record.",
+    }
+
+
+def clear_generate(home: Path, wg: str) -> dict[str, Any]:
+    """Cancel an unapproved page generation request so decisions can change."""
+
+    directory = wg_dir(home, wg)
+    package_dir = directory / "package"
+    approval = load_json(package_dir / "approval.json", {})
+    if isinstance(approval, dict) and approval.get("manifest_hash"):
+        raise ValueError("The package is already approved. Use Start over only after reconciling created Docs.")
+    receipts = read_receipts(home, wg)
+    if receipts.get("documents"):
+        raise ValueError("Google Doc receipts already exist. Reconcile the folder before clearing this request.")
+    removed: list[str] = []
+    for path in (
+        package_dir / "generate_request.json",
+        package_dir / "manifest.json",
+        package_dir / "watch.json",
+    ):
+        if path.exists():
+            path.unlink()
+            removed.append(path.name)
+    docs_dir = package_dir / "docs"
+    if docs_dir.exists():
+        shutil.rmtree(docs_dir)
+        removed.append("docs/")
+    return {"ok": True, "working_group": wg, "cleared": removed}
+
+
+def _batch_fingerprint(csv_hash: str, submissions: list[dict[str, Any]], model_plan_hash: str) -> str:
     payload = []
     for submission in submissions:
         payload.append(
@@ -114,13 +190,21 @@ def _batch_fingerprint(csv_hash: str, submissions: list[dict[str, Any]]) -> str:
                 "flags": submission["flags"],
             }
         )
-    return object_hash({"csv_sha256": csv_hash, "submissions": payload})
+    return object_hash({"csv_sha256": csv_hash, "model_plan_hash": model_plan_hash, "submissions": payload})
 
 
 def _archive_current(home: Path, wg: str) -> Path | None:
     source = wg_dir(home, wg)
     if not source.exists() or not any(source.iterdir()):
         return None
+    was_reviewed = any(
+        path.exists()
+        for path in (
+            source / "review" / "receipt.json",
+            source / "decisions.json",
+            source / "package" / "approval.json",
+        )
+    )
     target = source / "history" / f"{_now_slug()}-{secrets.token_hex(3)}"
     target.mkdir(parents=True, exist_ok=False)
     for entry in source.iterdir():
@@ -138,6 +222,11 @@ def _archive_current(home: Path, wg: str) -> Path | None:
             shutil.rmtree(entry)
         else:
             entry.unlink()
+    if not was_reviewed:
+        write_json_atomic(
+            target / "unreviewed.json",
+            {"reason": "batch was replaced before any review notice or decision", "archived_at": utc_now()},
+        )
     return target
 
 
@@ -149,15 +238,103 @@ def _teams_message_lines(lines: list[str]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def _submission_identity_keys(submission: dict[str, Any]) -> set[str]:
+    """Stable keys used to recognize a row that already appeared in a prior batch."""
+
+    keys: set[str] = set()
+    submission_id = str(submission.get("id", "")).strip()
+    name = " ".join(str(submission.get("name", "")).split()).casefold()
+    if submission_id and name:
+        keys.add(f"id:{submission_id}|{name}")
+    proposal = " ".join(str(submission.get("proposal", "")).split())
+    if proposal:
+        keys.add("proposal:" + sha256_text(proposal))
+    return keys
+
+
+def prior_batch_submissions(home: Path, wg: str) -> list[dict[str, Any]]:
+    """Return submissions from every archived batch, oldest first."""
+
+    result: list[dict[str, Any]] = []
+    history = wg_dir(home, wg) / "history"
+    if not history.is_dir():
+        return result
+    for batch_path in sorted(history.glob("*/batch.json")):
+        if (batch_path.parent / "unreviewed.json").exists():
+            continue
+        batch = load_json(batch_path, {})
+        if not isinstance(batch, dict):
+            continue
+        submissions = batch.get("submissions", [])
+        if isinstance(submissions, list):
+            result.extend(item for item in submissions if isinstance(item, dict))
+    return result
+
+
+def select_new_submissions(
+    submissions: list[dict[str, Any]], prior: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Split CSV rows into new submissions and rows already covered by a prior batch."""
+
+    seen_keys: set[str] = set()
+    for item in prior:
+        seen_keys.update(_submission_identity_keys(item))
+    fresh: list[dict[str, Any]] = []
+    carried: list[dict[str, str]] = []
+    for submission in submissions:
+        if _submission_identity_keys(submission) & seen_keys:
+            carried.append(
+                {
+                    "row": "",
+                    "id": str(submission["id"]),
+                    "reason": "already reviewed in a prior batch",
+                }
+            )
+            continue
+        fresh.append(submission)
+    return fresh, carried
+
+
+def load_new_submissions(
+    home: Path, wg: str, csv_path: Path
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, str]]]:
+    """Load a CSV and drop rows that were already reviewed in an archived batch."""
+
+    submissions, csv_meta = load_submissions(csv_path, wg)
+    fresh, carried = select_new_submissions(submissions, prior_batch_submissions(home, wg))
+    csv_meta = dict(csv_meta)
+    csv_meta["excluded"] = list(csv_meta.get("excluded", [])) + carried
+    csv_meta["carried_over"] = carried
+    return fresh, csv_meta, carried
+
+
+def _scores_for_ids(raw_scores: Any, ids: set[str]) -> Any:
+    """Limit a score record to this batch's submissions while preserving its plan."""
+
+    if not isinstance(raw_scores, dict) or not isinstance(raw_scores.get("submissions"), list):
+        return raw_scores
+    limited = dict(raw_scores)
+    limited["submissions"] = [
+        entry
+        for entry in raw_scores["submissions"]
+        if isinstance(entry, dict) and str(entry.get("id", "")) in ids
+    ]
+    return limited
+
+
 def prepare_review(home: Path, wg: str, csv_path: Path, scores_path: Path, new_batch: bool) -> dict[str, Any]:
     meta = wg_meta(wg)
-    submissions_raw, csv_meta = load_submissions(csv_path, wg)
+    submissions_raw, csv_meta, carried = load_new_submissions(home, wg, csv_path)
     raw_scores = load_json(scores_path, None)
     if raw_scores is None:
         raise ValueError(f"Score file not found: {scores_path}. Run score-template first.")
+    if not submissions_raw:
+        raise ValueError("No new submissions in this CSV; every row was already reviewed in a prior batch.")
+    raw_scores = _scores_for_ids(raw_scores, {str(item["id"]) for item in submissions_raw})
     scores = validate_scores(submissions_raw, raw_scores)
-    submissions = apply_scores(submissions_raw, scores, wg)
-    fingerprint = _batch_fingerprint(csv_meta["csv_sha256"], submissions)
+    model_plan = score_meta(raw_scores)
+    submissions = apply_scores(submissions_raw, scores, wg, model_plan)
+    fingerprint = _batch_fingerprint(csv_meta["csv_sha256"], submissions, model_plan["plan_hash"])
     directory = wg_dir(home, wg)
     directory.mkdir(parents=True, exist_ok=True)
     batch_path = directory / "batch.json"
@@ -191,18 +368,17 @@ def prepare_review(home: Path, wg: str, csv_path: Path, scores_path: Path, new_b
     token = token or secrets.token_urlsafe(24)
     review_url = f"{base_url}/r/{token}/"
     folder_link = folder_url(input_folder_id)
-    message = _teams_message_lines(
-        [
-            f"{meta['code']} review is ready for {len(submissions)} submissions.",
-            f"Open the {meta['code']} review: {review_url}",
-            f"Source folder: {folder_link}",
-        ]
-    )
+    message_lines = [f"{meta['code']} review is ready for {len(submissions)} new submissions."]
+    if carried:
+        message_lines.append(f"{len(carried)} previously reviewed submissions were skipped.")
+    message_lines.extend([f"Open the {meta['code']} review: {review_url}", f"Source folder: {folder_link}"])
+    message = _teams_message_lines(message_lines)
     core = {
         "schema_version": 1,
         "stage": "review",
         "working_group": {"code": meta["code"], "name": meta["name"], "key": wg},
         "batch_fingerprint": fingerprint,
+        "model_plan": model_plan,
         "review_url": review_url,
         "page_sha256": "",
         "teams": {"chat_id": chat_id, "message": message},
@@ -230,10 +406,12 @@ def prepare_review(home: Path, wg: str, csv_path: Path, scores_path: Path, new_b
             "schema_version": 1,
             "working_group": wg,
             "batch_fingerprint": fingerprint,
+            "model_plan": model_plan,
             "review_token": token,
             "csv_name": csv_meta["csv_name"],
             "csv_sha256": csv_meta["csv_sha256"],
             "excluded": csv_meta.get("excluded", []),
+            "carried_over": carried,
             "submission_count": len(submissions),
             "created_at": existing_batch.get("created_at", utc_now()) if existing_fingerprint == fingerprint else utc_now(),
             "updated_at": utc_now(),
@@ -270,6 +448,11 @@ def prepare_package(home: Path, wg: str) -> dict[str, Any]:
     meta = wg_meta(wg)
     batch = require_batch(home, wg)
     directory = wg_dir(home, wg)
+    conflicts = cfp_sync.read_conflicts(home, wg)
+    if conflicts:
+        raise ValueError(
+            "Shared reviewers recorded conflicting decisions. Resolve the conflict on the review page before generating documents."
+        )
     decisions = load_json(directory / "decisions.json", {})
     if not isinstance(decisions, dict):
         raise ValueError("decisions.json must contain an object.")
@@ -329,6 +512,7 @@ def prepare_package(home: Path, wg: str) -> dict[str, Any]:
         "stage": "package",
         "working_group": {"code": meta["code"], "name": meta["name"], "key": wg},
         "batch_fingerprint": batch["batch_fingerprint"],
+        "model_plan": batch.get("model_plan", {}),
         "folder_id": output_folder_id,
         "folder_url": folder_link,
         "documents": documents,
@@ -398,6 +582,7 @@ def approve(home: Path, wg: str, stage: str, manifest_hash: str, approved_by: st
     if isinstance(existing, dict) and existing.get("manifest_hash") == expected:
         return existing
     write_json_atomic(approval_path, approval)
+    _publish_state(home, f"Approve {wg} {stage}")
     return approval
 
 
@@ -532,6 +717,7 @@ def record_doc(home: Path, wg: str, submission_id: str, doc_id: str, doc_url: st
     receipts["manifest_hash"] = manifest["manifest_hash"]
     receipts["updated_at"] = utc_now()
     write_json_atomic(_receipts_path(home, wg), receipts)
+    _publish_state(home, f"Record {wg} document {submission_id}")
     return {"ok": True, "submission_id": submission_id, "receipt": documents[submission_id], "recorded": len(documents), "expected": len(expected)}
 
 
@@ -563,11 +749,17 @@ def record_message(home: Path, wg: str, stage: str, message_id: str) -> dict[str
         "chat_id": manifest.get("teams", {}).get("chat_id", ""),
     }
     write_json_atomic(receipt_path, receipt)
+    _publish_state(home, f"Record {wg} {stage} message")
     return receipt
 
 
 def status(home: Path, wg: str | None) -> dict[str, Any]:
-    result: dict[str, Any] = {"home": str(home), "config": str(config_path(home)), "working_groups": {}}
+    result: dict[str, Any] = {
+        "home": str(home),
+        "config": str(config_path(home)),
+        "sync": cfp_sync.status(home),
+        "working_groups": {},
+    }
     keys = [wg] if wg else list(WG_SPECS)
     for key in keys:
         directory = wg_dir(home, key)
@@ -575,37 +767,60 @@ def status(home: Path, wg: str | None) -> dict[str, Any]:
         decisions = load_json(directory / "decisions.json", {})
         manifest = load_json(directory / "package" / "manifest.json", {})
         approval = load_json(directory / "package" / "approval.json", {})
+        request = load_json(directory / "package" / "generate_request.json", {})
+        watch = load_json(directory / "package" / "watch.json", {})
         receipts = read_receipts(home, key) if directory.exists() else {"documents": {}}
         receipt = load_json(directory / "package" / "receipt.json", {})
         submissions = batch.get("submissions", []) if isinstance(batch, dict) else []
         progress = review_progress(submissions, decisions) if isinstance(submissions, list) else None
         no_action = bool(isinstance(manifest, dict) and manifest.get("no_action"))
+        approved = bool(
+            isinstance(manifest, dict)
+            and manifest.get("manifest_hash")
+            and isinstance(approval, dict)
+            and approval.get("manifest_hash") == manifest.get("manifest_hash")
+        )
+        documents_expected = len(manifest.get("documents", [])) if isinstance(manifest, dict) else 0
+        documents_recorded = len(receipts.get("documents", {})) if isinstance(receipts.get("documents"), dict) else 0
+        complete = bool(
+            no_action
+            or (
+                isinstance(manifest, dict)
+                and manifest.get("manifest_hash")
+                and isinstance(receipt, dict)
+                and receipt.get("manifest_hash") == manifest.get("manifest_hash")
+                and isinstance(receipts, dict)
+                and receipts.get("manifest_hash") == manifest.get("manifest_hash")
+                and documents_recorded == documents_expected
+            )
+        )
+        if complete:
+            phase = "complete"
+        elif approved:
+            phase = "package_approved"
+        elif isinstance(request, dict) and request.get("manifest_hash"):
+            phase = "generation_requested"
+        elif isinstance(progress, dict) and progress.get("awaiting"):
+            phase = "awaiting_review"
+        elif isinstance(progress, dict) and progress.get("total"):
+            phase = "ready_to_generate"
+        else:
+            phase = "no_csv"
         result["working_groups"][key] = {
             "code": WG_SPECS[key]["code"],
             "name": WG_SPECS[key]["name"],
             "batch_fingerprint": batch.get("batch_fingerprint", "") if isinstance(batch, dict) else "",
             "progress": progress,
+            "phase": phase,
+            "model_plan": batch.get("model_plan", {}) if isinstance(batch, dict) else {},
             "package_manifest_hash": manifest.get("manifest_hash", "") if isinstance(manifest, dict) else "",
-            "package_approved": bool(
-                isinstance(manifest, dict)
-                and manifest.get("manifest_hash")
-                and isinstance(approval, dict)
-                and approval.get("manifest_hash") == manifest.get("manifest_hash")
-            ),
-            "documents_recorded": len(receipts.get("documents", {})) if isinstance(receipts.get("documents"), dict) else 0,
-            "documents_expected": len(manifest.get("documents", [])) if isinstance(manifest, dict) else 0,
-            "complete": bool(
-                no_action
-                or (
-                    isinstance(manifest, dict)
-                    and manifest.get("manifest_hash")
-                    and isinstance(receipt, dict)
-                    and receipt.get("manifest_hash") == manifest.get("manifest_hash")
-                    and isinstance(receipts, dict)
-                    and receipts.get("manifest_hash") == manifest.get("manifest_hash")
-                    and len(receipts.get("documents", {})) == len(manifest.get("documents", []))
-                )
-            ),
+            "package_approved": approved,
+            "generation_requested": bool(isinstance(request, dict) and request.get("manifest_hash")),
+            "generation_manifest_hash": request.get("manifest_hash", "") if isinstance(request, dict) else "",
+            "documents_recorded": documents_recorded,
+            "documents_expected": documents_expected,
+            "watch": watch if isinstance(watch, dict) else {},
+            "complete": complete,
             "no_action": no_action,
         }
     return result
@@ -658,8 +873,19 @@ def run_week(
             }
             continue
 
-        submissions, csv_meta = load_submissions(csv_path, wg)
+        submissions, csv_meta, carried = load_new_submissions(home, wg, csv_path)
         excluded = csv_meta.get("excluded", [])
+        if not submissions:
+            report["working_groups"][wg] = {
+                "code": meta["code"],
+                "name": meta["name"],
+                "phase": "no_new",
+                "submission_count": 0,
+                "carried_over": carried,
+                "message": "No new submissions were found; every row was already reviewed in a prior batch.",
+                "next": "No review page was built for this working group.",
+            }
+            continue
         batch = load_json(directory / "batch.json", {})
         batch = batch if isinstance(batch, dict) else {}
         decisions = load_json(directory / "decisions.json", {})
@@ -705,8 +931,9 @@ def run_week(
             }
             continue
 
+        batch_scores = _scores_for_ids(raw_scores, {str(item["id"]) for item in submissions})
         try:
-            validate_scores(submissions, raw_scores)
+            validate_scores(submissions, batch_scores)
         except ValueError as exc:
             template_path = directory / "scores.template.json"
             if not template_path.exists():
@@ -734,6 +961,7 @@ def run_week(
             "name": meta["name"],
             "csv_names": [csv_path.name],
             "submission_count": len(submissions),
+            "carried_over": carried,
             "excluded": excluded,
             "review_url": review_manifest["review_url"],
             "review_manifest_hash": review_manifest["manifest_hash"],
@@ -744,23 +972,38 @@ def run_week(
         if progress["awaiting"]:
             result.update({
                 "phase": "awaiting_review",
-                "next": "Send the review link after its one approval. Say Continue after every submission is reviewed.",
+                "next": "Send the review link after its one approval. The page generates the package when every submission is decided.",
             })
         else:
-            package = prepare_package(home, wg)
-            if package.get("no_action"):
+            request = load_json(directory / "package" / "generate_request.json", {})
+            approval = load_json(directory / "package" / "approval.json", {})
+            request = request if isinstance(request, dict) else {}
+            approval = approval if isinstance(approval, dict) else {}
+            if request.get("no_action"):
                 result.update({
                     "phase": "no_action",
                     "message": "Every submission was rejected. No Google Docs or Teams package message will be created.",
                     "next": "No further action for this working group.",
                 })
+            elif request and approval.get("manifest_hash") == request.get("manifest_hash"):
+                result.update({
+                    "phase": "package_approved",
+                    "accepted_submission_count": request.get("accepted_count", 0),
+                    "package_manifest_hash": request.get("manifest_hash", ""),
+                    "next": "The package watcher will create only the approved Docs and send the package notice.",
+                })
+            elif request:
+                result.update({
+                    "phase": "generation_requested",
+                    "accepted_submission_count": request.get("accepted_count", 0),
+                    "package_manifest_hash": request.get("manifest_hash", ""),
+                    "next": "Open the review page and approve the exact package manifest to start document creation.",
+                })
             else:
                 result.update({
-                    "phase": "ready_for_package",
-                    "accepted_submission_count": package["accepted_submission_count"],
-                    "package_manifest_hash": package["manifest_hash"],
-                    "package_approval_prompt": package["approval_prompt"],
-                    "next": "Ask for one package approval, then create only the accepted Docs.",
+                    "phase": "ready_to_generate",
+                    "accepted_submission_count": progress["accepted"],
+                    "next": "Open the review page and click Generate submission documents at the bottom.",
                 })
         report["working_groups"][wg] = result
 
@@ -783,7 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
     preflight = sub.add_parser("preflight", help="Check the Harness settings and required connectors")
     preflight.add_argument("--json", action="store_true")
 
-    weekly = sub.add_parser("run-week", help="Run preflight, intake, scoring validation, review, and package staging")
+    weekly = sub.add_parser("run-week", help="Run preflight, intake, scoring validation, and review preparation")
     weekly.add_argument("--wg", action="append", choices=sorted(WG_SPECS), help="Limit to one or more working groups")
     weekly.add_argument("--new-batch", action="store_true", help="Archive open local state when a changed CSV is present")
     weekly.add_argument("--csv", action="append", default=[], metavar="WG=PATH", help="Use an explicit CSV for a WG")
@@ -792,6 +1035,10 @@ def build_parser() -> argparse.ArgumentParser:
     template.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
     template.add_argument("--csv", type=Path)
     template.add_argument("--output", type=Path)
+
+    model_plan = sub.add_parser("record-model-plan", help="Resolve and record the pinned scoring and formatting model types")
+    model_plan.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
+    model_plan.add_argument("--capabilities", type=Path, required=True, help="JSON from the live capability catalog")
 
     prepare = sub.add_parser("prepare-review", help="Validate scores and build the local review page")
     prepare.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
@@ -805,6 +1052,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     package = sub.add_parser("prepare-package", help="Stage accepted Google Doc content after every submission is reviewed")
     package.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
+
+    clear_generate_parser = sub.add_parser("clear-generate", help="Cancel an unapproved review-page generation request")
+    clear_generate_parser.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
 
     approve_parser = sub.add_parser("approve", help="Record one approval against an exact manifest hash")
     approve_parser.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
@@ -831,6 +1081,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_parser = sub.add_parser("status", help="Show local batch and package state")
     status_parser.add_argument("--wg", choices=sorted(WG_SPECS))
+
+    sync_init = sub.add_parser("sync-init", help="Configure the private shared-state repository")
+    sync_init.add_argument("--remote", required=True, help="Private git remote for review state")
+    sync_init.add_argument("--reviewer", default="", help="Name recorded for this device")
+    sync_init.add_argument("--branch", default="main")
+    sync_init.add_argument("--checkout", default="~/.cfp-working-group-review/shared")
+
+    sub.add_parser("sync-status", help="Show shared-state status and conflicts")
+    sub.add_parser("sync-pull", help="Pull shared state and merge decisions")
+
+    sync_publish = sub.add_parser("sync-publish", help="Publish the current local batch to shared state")
+    sync_publish.add_argument("--message", default="Sync review state")
     return parser
 
 
@@ -864,16 +1126,39 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report["ok"] else 2
         if args.command == "score-template":
             csv_path = args.csv or default_csv(home, args.wg)
-            submissions, _ = load_submissions(csv_path, args.wg)
+            submissions, _, carried = load_new_submissions(home, args.wg, csv_path)
             output = args.output or (wg_dir(home, args.wg) / "scores.template.json")
             write_json_atomic(output, score_template(submissions, args.wg))
-            print(f"Wrote scoring template for {len(submissions)} submissions: {output}")
+            print(f"Wrote scoring template for {len(submissions)} new submissions: {output}")
+            if carried:
+                print(f"Skipped {len(carried)} submissions already reviewed in a prior batch.")
             print("Fill title, subtitle, five 0/1/2 scores with rationales, fit, and flags. Save as scores.json.")
+            return 0
+        if args.command == "record-model-plan":
+            capabilities = load_json(args.capabilities, None)
+            if capabilities is None:
+                raise ValueError(f"Capability file not found: {args.capabilities}")
+            print_json(record_model_plan(home, args.wg, capabilities))
             return 0
         if args.command == "prepare-review":
             csv_path = args.csv or default_csv(home, args.wg)
             scores_path = args.scores or default_scores(home, args.wg)
+            if cfp_sync.enabled(home):
+                shared = cfp_sync.adopt_batch(home, args.wg, csv_path)
+                if shared:
+                    print_json({
+                        "ok": True,
+                        "working_group": args.wg,
+                        "review_url": shared["review_url"],
+                        "manifest_hash": shared["manifest_hash"],
+                        "approval_prompt": shared.get("approval_prompt", ""),
+                        "teams_message": shared.get("teams", {}).get("message", ""),
+                        "shared": True,
+                        "next": "This device adopted the shared batch. Do not send a second review notice.",
+                    })
+                    return 0
             manifest = prepare_review(home, args.wg, csv_path, scores_path, args.new_batch)
+            _publish_state(home, f"Prepare {args.wg} review batch")
             print_json({
                 "ok": True,
                 "working_group": args.wg,
@@ -884,9 +1169,24 @@ def main(argv: list[str] | None = None) -> int:
                 "next": "Ask for one approval to send this Teams review alert. Do not send it before the approval is recorded.",
             })
             return 0
+        if args.command == "sync-init":
+            print_json(cfp_sync.configure(home, args.remote, args.reviewer, args.branch, args.checkout))
+            return 0
+        if args.command == "sync-status":
+            print_json(cfp_sync.status(home))
+            return 0
+        if args.command == "sync-pull":
+            print_json(cfp_sync.pull(home))
+            return 0
+        if args.command == "sync-publish":
+            print_json(cfp_sync.publish(home, args.message))
+            return 0
         if args.command == "serve":
             if not args.all and not args.wg:
                 raise ValueError("Pass --wg <wg> or --all to serve prepared reviews.")
+            if cfp_sync.enabled(home):
+                cfp_sync.pull(home)
+                cfp_sync.start_background(home)
             config = require_config(home)
             review = config.get("review", {}) if isinstance(config.get("review"), dict) else {}
             targets = sorted(WG_SPECS) if args.all else [args.wg]
@@ -898,6 +1198,28 @@ def main(argv: list[str] | None = None) -> int:
                     if args.all:
                         continue
                     raise
+                group = wg_config(config, wg)
+                output_folder_id = str(group.get("output_folder_id", "")).strip()
+                folder_name = str(group.get("folder_name", "")).strip() or f"{group.get('code', '')}. {group.get('name', '')}"
+                from cfp_watch import notify as notify_watcher
+
+                def stage(wg_key: str = wg) -> dict[str, Any]:
+                    return prepare_package(home, wg_key)
+
+                def approve_stage(
+                    manifest_hash: str,
+                    approved_by: str,
+                    note: str,
+                    wg_key: str = wg,
+                ) -> dict[str, Any]:
+                    return approve(home, wg_key, "package", manifest_hash, approved_by, note)
+
+                def clear_stage(wg_key: str = wg) -> dict[str, Any]:
+                    return clear_generate(home, wg_key)
+
+                def wake_watcher(wg_key: str, manifest_hash: str) -> None:
+                    notify_watcher(home, wg_key, manifest_hash)
+
                 apps.append(
                     ReviewApplication(
                         wg,
@@ -906,6 +1228,13 @@ def main(argv: list[str] | None = None) -> int:
                         str(batch["batch_fingerprint"]),
                         batch["submissions"],
                         SKILL_ROOT / "assets" / "review.css",
+                        output_label=f"Output/{folder_name}",
+                        folder_url=folder_url(output_folder_id),
+                        stage_package=stage,
+                        approve_package=approve_stage,
+                        clear_package=clear_stage,
+                        watcher_notify=wake_watcher,
+                        excluded=batch.get("excluded", []),
                     )
                 )
             if not apps:
@@ -928,6 +1257,9 @@ def main(argv: list[str] | None = None) -> int:
                 "approval_prompt": manifest["approval_prompt"],
                 "next": "Ask for one approval of this exact package manifest. No Google Doc may be created before that approval is recorded.",
             })
+            return 0
+        if args.command == "clear-generate":
+            print_json(clear_generate(home, args.wg))
             return 0
         if args.command == "approve":
             receipt = approve(home, args.wg, args.stage, args.hash, args.approved_by, args.note)

@@ -14,6 +14,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from model_contract import (
+    FORMATTING_PROMPT_VERSION,
+    RUBRIC_VERSION,
+    SCORING_PROMPT_VERSION,
+    ModelContractError,
+    validate_plan,
+)
+
 
 WG_SPECS: dict[str, dict[str, str]] = {
     "wg1": {"key": "wg1", "code": "WG1", "name": "AI and Health", "slug": "ai-and-health"},
@@ -425,6 +433,15 @@ def score_template(submissions: list[dict[str, Any]], wg: str) -> dict[str, Any]
     meta = wg_meta(wg)
     return {
         "schema_version": 1,
+        "_meta": {
+            "model_plan": None,
+            "model_plan_hash": "",
+            "rubric_version": RUBRIC_VERSION,
+            "prompt_versions": {
+                "scoring": SCORING_PROMPT_VERSION,
+                "formatting": FORMATTING_PROMPT_VERSION,
+            },
+        },
         "working_group": meta["code"],
         "working_group_name": meta["name"],
         "rubric": {
@@ -453,6 +470,34 @@ def score_template(submissions: list[dict[str, Any]], wg: str) -> dict[str, Any]
     }
 
 
+def score_meta(raw_scores: Any) -> dict[str, Any]:
+    """Return the validated model plan recorded with a scoring record."""
+
+    if not isinstance(raw_scores, dict):
+        raise ValueError("Score file must contain an object.")
+    meta = raw_scores.get("_meta")
+    if not isinstance(meta, dict):
+        raise ValueError(
+            "The scoring record has no _meta model plan. Resolve the scoring and formatting model types "
+            "through the bundled model contract before scoring."
+        )
+    plan = meta.get("model_plan")
+    if not isinstance(plan, dict):
+        raise ValueError(
+            "The scoring record has no model_plan. Record the resolved model plan before scoring so "
+            "every user scores with the same model types."
+        )
+    try:
+        validated = validate_plan(plan)
+    except ModelContractError as exc:
+        raise ValueError(str(exc)) from exc
+    if meta.get("model_plan_hash") not in {"", None, validated["plan_hash"]}:
+        raise ValueError("The recorded model plan hash does not match the recorded model plan.")
+    if meta.get("rubric_version") not in {None, RUBRIC_VERSION}:
+        raise ValueError("The scoring record uses a different rubric version.")
+    return validated
+
+
 def _score_map(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict) and isinstance(raw.get("submissions"), list):
         result: dict[str, Any] = {}
@@ -471,7 +516,17 @@ def _score_map(raw: Any) -> dict[str, Any]:
     raise ValueError("Score file must contain an object keyed by submission ID, or a submissions list.")
 
 
-def validate_scores(submissions: list[dict[str, Any]], raw_scores: Any) -> dict[str, dict[str, Any]]:
+def validate_scores(
+    submissions: list[dict[str, Any]],
+    raw_scores: Any,
+    expected_plan: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    plan = score_meta(raw_scores)
+    if expected_plan is not None and plan["plan_hash"] != expected_plan.get("plan_hash"):
+        raise ValueError(
+            "The scoring record was produced with a different model plan. "
+            "Do not mix model types inside one batch; start a deliberate new batch or re-score."
+        )
     score_map = _score_map(raw_scores)
     expected = {submission["id"] for submission in submissions}
     missing = sorted(expected - set(score_map))
@@ -537,12 +592,19 @@ def validate_scores(submissions: list[dict[str, Any]], raw_scores: Any) -> dict[
     return normalized
 
 
-def apply_scores(submissions: list[dict[str, Any]], scores: dict[str, dict[str, Any]], wg: str) -> list[dict[str, Any]]:
+def apply_scores(
+    submissions: list[dict[str, Any]],
+    scores: dict[str, dict[str, Any]],
+    wg: str,
+    model_plan: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for submission in submissions:
         item = dict(submission)
         score = scores[str(submission["id"])]
         item.update(score)
+        if model_plan is not None:
+            item["model_plan"] = model_plan
         item["doc_title"] = document_title(wg, item)
         result.append(item)
     return result
@@ -587,6 +649,19 @@ def review_progress(submissions: list[dict[str, Any]], decisions: dict[str, Any]
 
 def render_doc(submission: dict[str, Any], record: dict[str, Any], wg: str) -> str:
     meta = wg_meta(wg)
+    plan = submission.get("model_plan") if isinstance(submission.get("model_plan"), dict) else {}
+    roles = plan.get("roles", {}) if isinstance(plan.get("roles"), dict) else {}
+    scoring_role = roles.get("scoring", {}) if isinstance(roles.get("scoring"), dict) else {}
+    formatting_role = roles.get("formatting", {}) if isinstance(roles.get("formatting"), dict) else {}
+    model_note = ""
+    if scoring_role and formatting_role:
+        model_note = (
+            f"<p><strong>Scoring model:</strong> {html.escape(str(scoring_role.get('model_type', '')))}"
+            f" ({html.escape(str(scoring_role.get('model', '')))})<br>"
+            f"<strong>Formatting model:</strong> {html.escape(str(formatting_role.get('model_type', '')))}"
+            f" ({html.escape(str(formatting_role.get('model', '')))})<br>"
+            f"<strong>Model plan:</strong> {html.escape(str(plan.get('plan_hash', '')))}</p>"
+        )
     themes = ", ".join(str(theme) for theme in submission["themes"]) or "Not provided"
     score_rows = "".join(
         f"""
@@ -655,6 +730,7 @@ def render_doc(submission: dict[str, Any], record: dict[str, Any], wg: str) -> s
     <p><strong>Review decision:</strong> {'Accept' if decision == 'accept' else 'Reject'}</p>
     <p><strong>Validation:</strong> {html.escape(validation_label(decision, str(submission['ai'])))}</p>
     <p><strong>Reviewed:</strong> {html.escape(reviewed_display or 'Not recorded')}</p>
+    {model_note}
   </div>
   <p><strong>Fit summary.</strong> {html.escape(str(submission['fit']))}</p>
   <p><strong>Review flags.</strong></p>

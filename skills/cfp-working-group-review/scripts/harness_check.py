@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from cfp_data import WG_SPECS
+from model_contract import MODEL_TYPE_VARIABLES
 from workspace_defaults import load_effective_config
 
 
@@ -195,6 +196,8 @@ def run_checks(config_path: Path, state_root: Path, skill_root: Path) -> dict[st
         "assets/review.css",
         "scripts/cfp_review.py",
         "scripts/cfp_data.py",
+        "scripts/cfp_watch.py",
+        "scripts/model_contract.py",
         "scripts/review_web.py",
         "scripts/workspace_defaults.py",
     ):
@@ -203,6 +206,23 @@ def run_checks(config_path: Path, state_root: Path, skill_root: Path) -> dict[st
             checks.append(item("pass", "assets", f"Bundled file present: {relative}"))
         else:
             checks.append(item("fail", "assets", f"Missing bundled file: {relative}", "Reinstall the complete skill folder or ZIP."))
+
+    checks.append(
+        item(
+            "pass",
+            "model_types",
+            "Model type variables are installed: "
+            + ", ".join(f"{role}={model_type}" for role, model_type in MODEL_TYPE_VARIABLES.items())
+            + ". Resolve them against the live catalog before scoring.",
+        )
+    )
+    checks.append(
+        item(
+            "pass",
+            "watcher",
+            "Resident watcher bookkeeping is installed. The watcher requires a dedicated Harness thread with Google and Teams access plus a recurring scheduled task.",
+        )
+    )
 
     integration_path, integration_state = load_integration_state()
     if not integration_path:

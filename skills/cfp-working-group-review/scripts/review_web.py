@@ -7,13 +7,15 @@ import fcntl
 import html
 import json
 import secrets
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 
 from cfp_data import (
     load_json,
+    object_hash,
     review_progress,
     review_record_complete,
     utc_now,
@@ -21,6 +23,7 @@ from cfp_data import (
     wg_meta,
     write_json_atomic,
 )
+from cfp_sync import clear_resolved_conflict
 
 
 MAX_BODY = 50_000
@@ -173,19 +176,87 @@ def render_proposal(text: str) -> str:
     return render_sections(text)
 
 
+def package_copy(state: dict[str, Any], output_label: str) -> str:
+    phase = str(state.get("phase", "awaiting"))
+    reviewed = int(state.get("reviewed", 0) or 0)
+    total = int(state.get("total", 0) or 0)
+    accepted = int(state.get("accepted", 0) or 0)
+    expected = int(state.get("documents_expected", 0) or 0)
+    recorded = int(state.get("documents_recorded", 0) or 0)
+    if phase == "awaiting":
+        return f"{reviewed} of {total} reviewed. Generate becomes available when every submission is decided."
+    if phase == "ready" and accepted == 0:
+        return f"{reviewed} of {total} reviewed. No submissions were accepted, so no documents will be created."
+    if phase == "ready":
+        return f"{reviewed} of {total} reviewed. {accepted} accepted for {output_label}."
+    if phase == "requested":
+        return f"{accepted} accepted. Review the exact package before creating documents in {output_label}."
+    if phase == "approved":
+        return f"Approved for {output_label}. The package watcher is creating {expected} document{'s' if expected != 1 else ''}."
+    if phase == "complete":
+        return f"Complete. {recorded} document{'s' if recorded != 1 else ''} in {output_label}."
+    if phase == "no_action":
+        return "Every submission was rejected. No documents or package message will be created."
+    return "The package state could not be read. Try again in a moment."
+
+
+def render_package_bar(state: dict[str, Any], output_label: str) -> str:
+    phase = str(state.get("phase", "awaiting"))
+    accepted = int(state.get("accepted", 0) or 0)
+    label = "Generate submission documents"
+    disabled = " disabled"
+    if phase == "ready":
+        disabled = ""
+        if accepted == 0:
+            label = "Complete with no documents"
+    elif phase in {"requested", "approved", "complete", "no_action"}:
+        disabled = " disabled"
+    return f'''
+        <section class="package-bar" id="packageBar" data-package-state="{escape(phase)}" aria-labelledby="packageHeading">
+          <div class="package-main">
+            <p class="eyebrow">Working group output</p>
+            <h2 id="packageHeading">Submission documents</h2>
+            <p class="package-copy" id="packageCopy">{escape(package_copy(state, output_label))}</p>
+          </div>
+          <div class="package-actions">
+            <button class="package-btn" id="generateButton" type="button"{disabled}>
+              <svg class="button-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M4 2.5h7l5 5v10H4z"/><path d="M11 2.5v5h5"/></svg>
+              <span id="generateLabel">{escape(label)}</span>
+            </button>
+          </div>
+          <div class="package-panel" id="packagePanel" hidden></div>
+        </section>'''
+
+
 def render_review_page(
     wg: str,
     submissions: list[dict[str, Any]],
     batch_fingerprint: str,
     excluded: list[dict[str, str]] | None = None,
+    package_state: dict[str, Any] | None = None,
+    output_label: str = "",
 ) -> str:
     meta = wg_meta(wg)
+    output_label = output_label or f"Output/{meta['code']}. {meta['name']}"
+    package_state = package_state or {
+        "phase": "awaiting",
+        "total": len(submissions),
+        "reviewed": 0,
+        "accepted": 0,
+        "documents_expected": 0,
+        "documents_recorded": 0,
+        "accepted_submissions": [],
+        "locked": False,
+        "no_action": False,
+    }
     cards = "\n".join(render_card(submission, {}) for submission in submissions)
+    package_bar = render_package_bar(package_state, output_label)
+    package_json = json.dumps(package_state, ensure_ascii=True).replace("</", "<\\/")
     progress = review_progress(submissions, {})
     excluded_note = ""
     if excluded:
         items = "".join(
-            f"<li>Row {escape(str(item.get('row', '')))}"
+            f"<li>{'Row ' + escape(str(item['row'])) if item.get('row') else 'Submission'}"
             f"{' (ID ' + escape(str(item['id'])) + ')' if item.get('id') else ''}: "
             f"{escape(str(item.get('reason', 'excluded')))}</li>"
             for item in excluded
@@ -254,6 +325,8 @@ def render_review_page(
 
         <section class="cards" id="cards" aria-label="Submissions">{cards}
         </section>
+
+        {package_bar}
       </div>
     </div>
   </main>
@@ -269,15 +342,19 @@ def render_review_page(
 
   <script id="submission-data" type="application/json">{data}</script>
   <script id="decision-data" type="application/json">{initial_decisions}</script>
+  <script id="package-data" type="application/json">{package_json}</script>
   <script>
     (function () {{
       'use strict';
 
       var SUBMISSIONS = JSON.parse(document.getElementById('submission-data').textContent);
       var decisions = JSON.parse(document.getElementById('decision-data').textContent);
+      var packageState = JSON.parse(document.getElementById('package-data').textContent);
       var batchFingerprint = {json.dumps(batch_fingerprint)};
       var noteTimers = {{}};
       var pending = {{}};
+      var packageBusy = false;
+      var packagePoll = null;
       var toast = document.getElementById('toast');
       var toastTimer;
 
@@ -298,6 +375,220 @@ def render_review_page(
 
       function recordFor(id) {{
         return decisions[id] || {{}};
+      }}
+
+      function reviewedCount() {{
+        return SUBMISSIONS.filter(function (submission) {{
+          var decision = recordFor(submission.id).decision;
+          return decision === 'accept' || decision === 'reject';
+        }}).length;
+      }}
+
+      function acceptedCount() {{
+        return SUBMISSIONS.filter(function (submission) {{ return recordFor(submission.id).decision === 'accept'; }}).length;
+      }}
+
+      function clientPhase() {{
+        if (['requested', 'approved', 'complete', 'no_action'].indexOf(packageState.phase) !== -1) return packageState.phase;
+        if (reviewedCount() < SUBMISSIONS.length) return 'awaiting';
+        if (acceptedCount() === 0) return 'ready_empty';
+        return 'ready';
+      }}
+
+      function phaseCopy(phase) {{
+        var reviewed = reviewedCount();
+        var accepted = acceptedCount();
+        var total = SUBMISSIONS.length;
+        var label = packageState.output_label || 'the working group output folder';
+        var expected = packageState.documents_expected || accepted;
+        var recorded = packageState.documents_recorded || 0;
+        if (phase === 'awaiting') return reviewed + ' of ' + total + ' reviewed. Generate becomes available when every submission is decided.';
+        if (phase === 'ready_empty') return reviewed + ' of ' + total + ' reviewed. No submissions were accepted, so no documents will be created.';
+        if (phase === 'ready') return reviewed + ' of ' + total + ' reviewed. ' + accepted + ' accepted for ' + label + '.';
+        if (phase === 'requested') return accepted + ' accepted. Confirm the exact package before creating documents in ' + label + '.';
+        if (phase === 'approved') return 'Approved for ' + label + '. The package watcher is creating ' + expected + ' document' + (expected === 1 ? '' : 's') + '.';
+        if (phase === 'complete') return 'Complete. ' + recorded + ' document' + (recorded === 1 ? '' : 's') + ' in ' + label + '.';
+        if (phase === 'no_action') return 'Every submission was rejected. No documents or package message will be created.';
+        return 'The package state could not be read. Try again in a moment.';
+      }}
+
+      function escapeHtml(value) {{
+        return String(value).replace(/[&<>"']/g, function (char) {{
+          return {{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[char];
+        }});
+      }}
+
+      function renderPackagePanel(phase) {{
+        var panel = document.getElementById('packagePanel');
+        if (!panel) return;
+        var expected = packageState.documents_expected || acceptedCount();
+        var recorded = packageState.documents_recorded || 0;
+        var label = packageState.output_label || 'the working group output folder';
+        var hash = packageState.manifest_hash || '';
+        if (phase === 'requested') {{
+          panel.hidden = false;
+          panel.innerHTML = '<div class="package-card">' +
+            '<p class="eyebrow">Ready to create</p>' +
+            '<p><strong>' + expected + ' document' + (expected === 1 ? '' : 's') + '</strong> will be created in <strong>' + escapeHtml(label) + '</strong>.</p>' +
+            '<p class="package-hash">Manifest <code>' + escapeHtml(hash) + '</code></p>' +
+            '<div class="package-buttons">' +
+            '<button class="package-btn is-primary" id="approvePackageButton" type="button">Create ' + expected + ' document' + (expected === 1 ? '' : 's') + '</button>' +
+            '<button class="package-btn is-secondary" id="cancelPackageButton" type="button">Cancel</button>' +
+            '</div>' +
+            '<p class="package-hint">Decisions are locked once generation starts.</p>' +
+            '</div>';
+          return;
+        }}
+        if (phase === 'approved') {{
+          panel.hidden = false;
+          var watchStatus = packageState.watch && packageState.watch.status ? packageState.watch.status : 'queued';
+          var error = packageState.watch && packageState.watch.last_error ? '<p class="package-error">' + escapeHtml(packageState.watch.last_error) + '</p>' : '';
+          panel.innerHTML = '<div class="package-card is-approved">' +
+            '<p class="eyebrow">Approved</p>' +
+            '<p>The package watcher is creating documents in <strong>' + escapeHtml(label) + '</strong>. ' + recorded + ' of ' + expected + ' recorded.</p>' +
+            '<div class="package-progress" role="progressbar" aria-valuemin="0" aria-valuemax="' + expected + '" aria-valuenow="' + recorded + '"><span style="width:' + (expected ? Math.round((recorded / expected) * 100) : 0) + '%"></span></div>' +
+            '<p class="package-hint">Watcher status: ' + escapeHtml(watchStatus) + '</p>' + error +
+            '</div>';
+          return;
+        }}
+        if (phase === 'complete') {{
+          panel.hidden = false;
+          var link = packageState.folder_url ? '<p><a href="' + escapeHtml(packageState.folder_url) + '" target="_blank" rel="noopener">Open ' + escapeHtml(label) + '</a></p>' : '';
+          panel.innerHTML = '<div class="package-card is-complete"><p class="eyebrow">Complete</p><p><strong>' + recorded + ' document' + (recorded === 1 ? '' : 's') + '</strong> created in <strong>' + escapeHtml(label) + '</strong>.</p>' + link + '</div>';
+          return;
+        }}
+        if (phase === 'no_action') {{
+          panel.hidden = false;
+          panel.innerHTML = '<div class="package-card is-complete"><p class="eyebrow">Complete</p><p>No accepted submissions. Nothing was created.</p></div>';
+          return;
+        }}
+        panel.hidden = true;
+        panel.innerHTML = '';
+      }}
+
+      function updatePackageBar() {{
+        var bar = document.getElementById('packageBar');
+        var button = document.getElementById('generateButton');
+        var label = document.getElementById('generateLabel');
+        var copy = document.getElementById('packageCopy');
+        if (!bar || !button || !label || !copy) return;
+        var phase = clientPhase();
+        var locked = !!packageState.locked || ['requested', 'approved', 'complete', 'no_action'].indexOf(phase) !== -1;
+        bar.setAttribute('data-package-state', phase);
+        copy.textContent = phaseCopy(phase);
+        button.hidden = ['approved', 'complete', 'no_action', 'requested'].indexOf(phase) !== -1;
+        button.disabled = packageBusy || phase === 'awaiting' || locked;
+        label.textContent = phase === 'ready_empty' ? 'Complete with no documents' : 'Generate submission documents';
+        renderPackagePanel(phase);
+        document.querySelectorAll('.decision-btn').forEach(function (decisionButton) {{
+          decisionButton.disabled = locked || packageBusy;
+        }});
+        document.querySelectorAll('[data-note-for]').forEach(function (note) {{
+          note.disabled = locked;
+        }});
+      }}
+
+      function postJson(url, body) {{
+        return fetch(url, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(body)
+        }}).then(function (response) {{
+          return response.json().catch(function () {{ return {{}}; }}).then(function (payload) {{
+            if (!response.ok) throw new Error(payload.error || 'The review server did not complete the request.');
+            return payload;
+          }});
+        }});
+      }}
+
+      function startPackagePoll() {{
+        if (packagePoll) return;
+        packagePoll = setInterval(refreshPackageState, 5000);
+      }}
+
+      function stopPackagePoll() {{
+        if (!packagePoll) return;
+        clearInterval(packagePoll);
+        packagePoll = null;
+      }}
+
+      function refreshPackageState() {{
+        return fetch('api/package-state', {{ cache: 'no-store' }})
+          .then(function (response) {{
+            if (!response.ok) throw new Error('The review server is not responding.');
+            return response.json();
+          }})
+          .then(function (payload) {{
+            packageState = payload.package || packageState;
+            updatePackageBar();
+            if (packageState.phase === 'approved') startPackagePoll();
+            if (packageState.phase === 'complete' || packageState.phase === 'no_action') stopPackagePoll();
+          }})
+          .catch(function (error) {{
+            showToast('Could not refresh document status. ' + error.message);
+          }});
+      }}
+
+      function generatePackage() {{
+        if (packageBusy) return;
+        if (reviewedCount() < SUBMISSIONS.length) return;
+        packageBusy = true;
+        updatePackageBar();
+        postJson('api/generate', {{ batch_fingerprint: batchFingerprint }})
+          .then(function (payload) {{
+            packageState = payload.package || packageState;
+            showToast(packageState.no_action ? 'Review completed with no documents.' : 'Package prepared. Confirm to create documents.');
+            updatePackageBar();
+          }})
+          .catch(function (error) {{
+            showToast('Could not prepare documents. ' + error.message);
+          }})
+          .then(function () {{
+            packageBusy = false;
+            updatePackageBar();
+          }});
+      }}
+
+      function approvePackage() {{
+        if (packageBusy || !packageState.manifest_hash) return;
+        packageBusy = true;
+        updatePackageBar();
+        postJson('api/package-approve', {{
+          batch_fingerprint: batchFingerprint,
+          manifest_hash: packageState.manifest_hash
+        }})
+          .then(function (payload) {{
+            packageState = payload.package || packageState;
+            showToast('Documents approved. The package watcher is starting.');
+            updatePackageBar();
+            startPackagePoll();
+          }})
+          .catch(function (error) {{
+            showToast('Approval was not recorded. ' + error.message);
+          }})
+          .then(function () {{
+            packageBusy = false;
+            updatePackageBar();
+          }});
+      }}
+
+      function cancelPackage() {{
+        if (packageBusy) return;
+        packageBusy = true;
+        updatePackageBar();
+        postJson('api/generate-cancel', {{ batch_fingerprint: batchFingerprint }})
+          .then(function (payload) {{
+            packageState = payload.package || packageState;
+            showToast('Generation cancelled. Decisions are editable again.');
+            updatePackageBar();
+          }})
+          .catch(function (error) {{
+            showToast('Could not cancel generation. ' + error.message);
+          }})
+          .then(function () {{
+            packageBusy = false;
+            updatePackageBar();
+          }});
       }}
 
       function stateCopy(record, submission) {{
@@ -344,12 +635,13 @@ def render_review_page(
         document.getElementById('statAccepted').textContent = String(accepted.length);
         var progress = document.getElementById('reviewProgress');
         if (reviewed.length === SUBMISSIONS.length) {{
-          progress.textContent = 'All ' + SUBMISSIONS.length + ' submissions reviewed. The package is ready to prepare.';
+          progress.textContent = 'All ' + SUBMISSIONS.length + ' submissions reviewed. Generate the submission documents below.';
           progress.className = 'review-progress is-complete';
         }} else {{
           progress.textContent = reviewed.length + ' of ' + SUBMISSIONS.length + ' reviewed.';
           progress.className = 'review-progress';
         }}
+        updatePackageBar();
       }}
 
       function setBusy(card, busy) {{
@@ -381,6 +673,10 @@ def render_review_page(
         var submission = submissionById(id);
         var card = cardFor(id);
         if (!submission || !card || pending[id]) return;
+        if (packageState.locked || ['requested', 'approved', 'complete', 'no_action'].indexOf(packageState.phase) !== -1) {{
+          showToast('Decisions are locked for this package.');
+          return;
+        }}
         var current = recordFor(id);
         if (current.decision === decision) return;
         var noteField = card.querySelector('[data-note-for="' + id + '"]');
@@ -411,6 +707,7 @@ def render_review_page(
         var card = cardFor(id);
         var note = card && card.querySelector('[data-note-for="' + id + '"]');
         if (!submission || !note || pending[id]) return;
+        if (packageState.locked || ['requested', 'approved', 'complete', 'no_action'].indexOf(packageState.phase) !== -1) return;
         var current = recordFor(id);
         if ((current.note || '') === note.value) return;
         pending[id] = true;
@@ -450,6 +747,9 @@ def render_review_page(
       }}
 
       document.addEventListener('click', function (event) {{
+        if (event.target.closest('#generateButton')) {{ generatePackage(); return; }}
+        if (event.target.closest('#approvePackageButton')) {{ approvePackage(); return; }}
+        if (event.target.closest('#cancelPackageButton')) {{ cancelPackage(); return; }}
         var button = event.target.closest('[data-choice]');
         if (!button) return;
         setDecision(button.getAttribute('data-submission-id'), button.getAttribute('data-choice'));
@@ -473,6 +773,13 @@ def render_review_page(
 
       updateStats();
       loadDecisions();
+      refreshPackageState();
+      setInterval(function () {{
+        if (Object.keys(pending).some(function (key) {{ return pending[key]; }})) return;
+        var active = document.activeElement;
+        if (active && active.matches && active.matches('[data-note-for]')) return;
+        loadDecisions();
+      }}, 10000);
     }}());
   </script>
 </body>
@@ -503,7 +810,10 @@ class DecisionStore:
 
     def package_locked(self) -> bool:
         approval = load_json(self.wg_dir / "package" / "approval.json", {})
-        return isinstance(approval, dict) and approval.get("stage") == "package"
+        if isinstance(approval, dict) and approval.get("stage") == "package":
+            return True
+        request = load_json(self.wg_dir / "package" / "generate_request.json", {})
+        return isinstance(request, dict) and bool(request.get("manifest_hash"))
 
     def update(self, payload: dict[str, Any]) -> dict[str, Any]:
         submission_id = str(payload.get("submission_id", "")).strip()
@@ -520,7 +830,7 @@ class DecisionStore:
         if not fingerprint or fingerprint != self.current_fingerprint():
             raise RuntimeError("This review page belongs to an older batch. Refresh the page or request a new link.")
         if self.package_locked():
-            raise PermissionError("The package approval is already recorded. Decisions are locked for this batch.")
+            raise PermissionError("Document generation is already requested or approved. Decisions are locked for this batch.")
 
         with self._locked():
             data = self.read()
@@ -537,6 +847,7 @@ class DecisionStore:
             record["batch_fingerprint"] = fingerprint
             data[submission_id] = record
             write_json_atomic(self.decisions_path, data)
+            clear_resolved_conflict(self.wg_dir, submission_id, decision)
             return record
 
 
@@ -614,35 +925,74 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 return
             self.send_json({"decisions": app.store.read(), "batch_fingerprint": fingerprint})
             return
+        if route == "api/package-state":
+            fingerprint = app.store.current_fingerprint()
+            if fingerprint != app.batch_fingerprint:
+                self.send_json({"error": "This review page belongs to an older batch."}, 409)
+                return
+            self.send_json({"package": app.package_state()})
+            return
         self.send_json({"error": "Not found"}, 404)
 
-    def do_POST(self) -> None:
-        token, route = self.route()
-        app = self.app_for_token(token)
-        if not app or route != "api/decision":
-            self.send_json({"error": "Not found"}, 404)
-            return
+    def read_payload(self) -> dict[str, Any] | None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self.send_json({"error": "Invalid content length."}, 400)
-            return
+            return None
         if length <= 0 or length > MAX_BODY:
             self.send_json({"error": "Invalid request size."}, 400)
-            return
+            return None
         try:
             payload = json.loads(self.rfile.read(length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self.send_json({"error": "Invalid JSON."}, 400)
-            return
+            return None
         if not isinstance(payload, dict):
             self.send_json({"error": "Expected a JSON object."}, 400)
+            return None
+        return payload
+
+    def do_POST(self) -> None:
+        token, route = self.route()
+        app = self.app_for_token(token)
+        if not app or route not in {"api/decision", "api/generate", "api/package-approve", "api/generate-cancel"}:
+            self.send_json({"error": "Not found"}, 404)
             return
-        if str(payload.get("submission_id", "")) not in app.submission_ids:
-            self.send_json({"error": "Unknown submission for this working group."}, 400)
+        payload = self.read_payload()
+        if payload is None:
+            return
+        if route == "api/decision":
+            if str(payload.get("submission_id", "")) not in app.submission_ids:
+                self.send_json({"error": "Unknown submission for this working group."}, 400)
+                return
+            try:
+                record = app.store.update(payload)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, 409)
+                return
+            except RuntimeError as exc:
+                self.send_json({"error": str(exc)}, 409)
+                return
+            except ValueError as exc:
+                self.send_json({"error": str(exc)}, 400)
+                return
+            self.send_json({"ok": True, "submission_id": payload["submission_id"], "record": record})
+            return
+        if payload.get("batch_fingerprint") != app.batch_fingerprint:
+            self.send_json({"error": "This review page belongs to an older batch."}, 409)
             return
         try:
-            record = app.store.update(payload)
+            if route == "api/generate":
+                package = app.generate()
+            elif route == "api/package-approve":
+                package = app.approve(
+                    str(payload.get("manifest_hash", "")),
+                    "Reviewer (review page)",
+                    "Approved in the review page.",
+                )
+            else:
+                package = app.cancel()
         except PermissionError as exc:
             self.send_json({"error": str(exc)}, 409)
             return
@@ -652,7 +1002,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json({"error": str(exc)}, 400)
             return
-        self.send_json({"ok": True, "submission_id": payload["submission_id"], "record": record})
+        self.send_json({"ok": True, "package": package})
 
 
 class ReviewApplication:
@@ -664,6 +1014,13 @@ class ReviewApplication:
         batch_fingerprint: str,
         submissions: list[dict[str, Any]],
         css_path: Path,
+        output_label: str = "",
+        folder_url: str = "",
+        stage_package: Callable[[], dict[str, Any]] | None = None,
+        approve_package: Callable[[str, str, str], dict[str, Any]] | None = None,
+        clear_package: Callable[[], dict[str, Any]] | None = None,
+        watcher_notify: Callable[[str, str], None] | None = None,
+        excluded: list[dict[str, str]] | None = None,
     ):
         self.wg = wg
         self.wg_dir = wg_dir
@@ -672,17 +1029,186 @@ class ReviewApplication:
         self.submissions = submissions
         self.submission_ids = {str(item["id"]) for item in submissions}
         self.css_path = css_path
+        self.output_label = output_label
+        self.folder_url = folder_url
+        self.stage_package = stage_package
+        self.approve_package = approve_package
+        self.clear_package = clear_package
+        self.watcher_notify = watcher_notify
+        self.excluded = excluded or []
         self.store = DecisionStore(wg_dir)
-        self._page: str | None = None
+
+    @property
+    def package_dir(self) -> Path:
+        return self.wg_dir / "package"
+
+    @contextmanager
+    def package_lock(self) -> Any:
+        path = self.package_dir / ".generate.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+")
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            handle.close()
+
+    def package_state(self) -> dict[str, Any]:
+        decisions = self.store.read()
+        progress = review_progress(self.submissions, decisions)
+        request = load_json(self.package_dir / "generate_request.json", {})
+        manifest = load_json(self.package_dir / "manifest.json", {})
+        approval = load_json(self.package_dir / "approval.json", {})
+        receipts = load_json(self.package_dir / "receipts.json", {})
+        receipt = load_json(self.package_dir / "receipt.json", {})
+        watch = load_json(self.package_dir / "watch.json", {})
+        request = request if isinstance(request, dict) else {}
+        manifest = manifest if isinstance(manifest, dict) else {}
+        approval = approval if isinstance(approval, dict) else {}
+        receipts = receipts if isinstance(receipts, dict) else {}
+        receipt = receipt if isinstance(receipt, dict) else {}
+        watch = watch if isinstance(watch, dict) else {}
+        documents = receipts.get("documents", {}) if isinstance(receipts.get("documents"), dict) else {}
+        documents_expected = len(manifest.get("documents", [])) if isinstance(manifest.get("documents"), list) else 0
+        documents_recorded = len(documents)
+        no_action = bool(manifest.get("no_action") or request.get("no_action"))
+        approved = bool(
+            manifest.get("manifest_hash")
+            and approval.get("manifest_hash") == manifest.get("manifest_hash")
+            and approval.get("stage") == "package"
+        )
+        complete = bool(
+            no_action
+            or (
+                approved
+                and receipts.get("manifest_hash") == manifest.get("manifest_hash")
+                and receipt.get("manifest_hash") == manifest.get("manifest_hash")
+                and documents_recorded == documents_expected
+            )
+        )
+        if complete:
+            phase = "no_action" if no_action else "complete"
+        elif approved:
+            phase = "approved"
+        elif request.get("manifest_hash"):
+            phase = "requested"
+        elif progress["awaiting"]:
+            phase = "awaiting"
+        elif progress["total"]:
+            phase = "ready"
+        else:
+            phase = "awaiting"
+        accepted_ids = [
+            str(item["id"]) for item in self.submissions if decisions.get(str(item["id"]), {}).get("decision") == "accept"
+        ]
+        return {
+            "phase": phase,
+            "total": progress["total"],
+            "reviewed": progress["reviewed"],
+            "accepted": progress["accepted"],
+            "accepted_submissions": accepted_ids,
+            "documents_expected": documents_expected,
+            "documents_recorded": documents_recorded,
+            "manifest_hash": request.get("manifest_hash") or manifest.get("manifest_hash", ""),
+            "requested_at": request.get("requested_at", ""),
+            "approved_at": approval.get("approved_at", ""),
+            "output_label": self.output_label,
+            "folder_url": self.folder_url,
+            "locked": bool(request.get("manifest_hash") or approved),
+            "no_action": no_action,
+            "watch": watch,
+        }
+
+    def generate(self) -> dict[str, Any]:
+        if self.stage_package is None:
+            raise RuntimeError("Package generation is not available on this review server.")
+        with self.package_lock():
+            request = load_json(self.package_dir / "generate_request.json", {})
+            request = request if isinstance(request, dict) else {}
+            if request.get("manifest_hash"):
+                if request.get("batch_fingerprint") == self.batch_fingerprint:
+                    return self.package_state()
+                raise RuntimeError("A generation request belongs to a different batch. Reconcile it before continuing.")
+            decisions = self.store.read()
+            progress = review_progress(self.submissions, decisions)
+            if progress["awaiting"]:
+                raise ValueError(
+                    "Every submission must be reviewed before generating documents. Awaiting: "
+                    + str(progress["awaiting"])
+                )
+            manifest = self.stage_package()
+            decision_payload = {
+                str(item["id"]): decisions.get(str(item["id"]), {}) for item in self.submissions
+            }
+            payload = {
+                "schema_version": 1,
+                "batch_fingerprint": self.batch_fingerprint,
+                "decisions_hash": object_hash(decision_payload),
+                "requested_at": utc_now(),
+                "manifest_hash": manifest.get("manifest_hash", ""),
+                "accepted_count": manifest.get("accepted_submission_count", 0),
+                "documents": [
+                    {
+                        "submission_id": document.get("submission_id"),
+                        "doc_title": document.get("doc_title"),
+                        "folder_id": document.get("folder_id"),
+                    }
+                    for document in manifest.get("documents", [])
+                ],
+                "no_action": bool(manifest.get("no_action")),
+                "source": "review_page",
+            }
+            write_json_atomic(self.package_dir / "generate_request.json", payload)
+            return self.package_state()
+
+    def approve(self, manifest_hash: str, approved_by: str, note: str) -> dict[str, Any]:
+        if self.approve_package is None:
+            raise RuntimeError("Package approval is not available on this review server.")
+        with self.package_lock():
+            request = load_json(self.package_dir / "generate_request.json", {})
+            request = request if isinstance(request, dict) else {}
+            if not request.get("manifest_hash"):
+                raise ValueError("Generate the submission documents before approving the package.")
+            if request.get("no_action"):
+                raise ValueError("There are no accepted submissions to approve.")
+            if manifest_hash != request.get("manifest_hash"):
+                raise ValueError("The approval does not match the prepared package. Refresh the page and try again.")
+            decisions = self.store.read()
+            decision_payload = {
+                str(item["id"]): decisions.get(str(item["id"]), {}) for item in self.submissions
+            }
+            if object_hash(decision_payload) != request.get("decisions_hash"):
+                raise ValueError("A review decision changed after the package was prepared. Cancel and prepare it again.")
+            self.approve_package(manifest_hash, approved_by, note)
+            if self.watcher_notify is not None:
+                try:
+                    self.watcher_notify(self.wg, manifest_hash)
+                except Exception as exc:  # notification is best effort; the watcher schedule still picks it up
+                    print(f"[review] watcher notification failed for {self.wg}: {exc}", flush=True)
+            return self.package_state()
+
+    def cancel(self) -> dict[str, Any]:
+        if self.clear_package is None:
+            raise RuntimeError("Package cancellation is not available on this review server.")
+        with self.package_lock():
+            approval = load_json(self.package_dir / "approval.json", {})
+            if isinstance(approval, dict) and approval.get("manifest_hash"):
+                raise PermissionError("The package is already approved and cannot be cancelled from the review page.")
+            receipts = load_json(self.package_dir / "receipts.json", {})
+            if isinstance(receipts, dict) and receipts.get("documents"):
+                raise PermissionError("Google Doc receipts already exist. Reconcile the output folder first.")
+            self.clear_package()
+            return self.package_state()
 
     def page(self) -> str:
-        if self._page is None:
-            self._page = render_review_page(
-                self.wg,
-                self.submissions,
-                self.batch_fingerprint,
-            )
-        return self._page
+        return render_review_page(
+            self.wg,
+            self.submissions,
+            self.batch_fingerprint,
+            excluded=self.excluded,
+            package_state=self.package_state(),
+            output_label=self.output_label,
+        )
 
 
 class ReviewHub:
