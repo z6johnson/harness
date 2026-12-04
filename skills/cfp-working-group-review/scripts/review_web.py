@@ -1020,6 +1020,7 @@ class ReviewApplication:
         approve_package: Callable[[str, str, str], dict[str, Any]] | None = None,
         clear_package: Callable[[], dict[str, Any]] | None = None,
         watcher_notify: Callable[[str, str], None] | None = None,
+        generate_notice: Callable[[dict[str, Any]], None] | None = None,
         excluded: list[dict[str, str]] | None = None,
     ):
         self.wg = wg
@@ -1035,6 +1036,7 @@ class ReviewApplication:
         self.approve_package = approve_package
         self.clear_package = clear_package
         self.watcher_notify = watcher_notify
+        self.generate_notice = generate_notice
         self.excluded = excluded or []
         self.store = DecisionStore(wg_dir)
 
@@ -1159,6 +1161,11 @@ class ReviewApplication:
                 "source": "review_page",
             }
             write_json_atomic(self.package_dir / "generate_request.json", payload)
+            if self.generate_notice is not None:
+                try:
+                    self.generate_notice(payload)
+                except Exception as exc:  # the request is saved; the watcher still sees it
+                    print(f"[review] operator notice failed for {self.wg}: {exc}", flush=True)
             return self.package_state()
 
     def approve(self, manifest_hash: str, approved_by: str, note: str) -> dict[str, Any]:

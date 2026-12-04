@@ -22,11 +22,21 @@ sys.path.insert(0, str(SCRIPTS))
 from cfp_data import load_json, load_submissions, manual_review_flags, validate_scores, write_json_atomic  # noqa: E402
 import cfp_sync  # noqa: E402
 from model_contract import DEFAULT_CAPABILITIES, default_plan, resolve_plan  # noqa: E402
-from cfp_watch import claim, mark_done, notify, register, scan, watcher_role  # noqa: E402
+from cfp_watch import (  # noqa: E402
+    claim,
+    mark_done,
+    notify,
+    operator_notice_status,
+    record_operator_message,
+    register,
+    scan,
+    watcher_role,
+)
 from review_web import render_review_page  # noqa: E402
 from cfp_review import (  # noqa: E402
     approve,
     clear_generate,
+    create_operator_notice,
     init_config,
     prepare_package,
     prepare_review,
@@ -34,6 +44,7 @@ from cfp_review import (  # noqa: E402
     record_doc,
     record_message,
     release,
+    review_notice_status,
     run_week,
     status,
     wg_dir,
@@ -206,6 +217,61 @@ class WorkflowTest(unittest.TestCase):
             ),
             clear_package=lambda: clear_generate(self.home, "wg1"),
         )
+
+    def test_new_csv_notice_is_automatic_and_recorded_once(self) -> None:
+        notice = review_notice_status(self.home, "wg1")
+        self.assertTrue(notice["pending"])
+        self.assertEqual(notice["recipient"], "Mila")
+        self.assertIn("A new WG1 CSV was uploaded", notice["message"])
+        approval = load_json(wg_dir(self.home, "wg1") / "review" / "approval.json", {})
+        self.assertTrue(approval.get("automatic"))
+        self.assertEqual(approval.get("manifest_hash"), self.manifest["manifest_hash"])
+
+        receipt = record_message(self.home, "wg1", "review", "review-message-1")
+        self.assertEqual(receipt["message_id"], "review-message-1")
+        notice = review_notice_status(self.home, "wg1")
+        self.assertTrue(notice["sent"])
+        self.assertFalse(notice["pending"])
+
+    def test_generate_queues_a_review_complete_notice_for_zach(self) -> None:
+        config = load_json(self.home / "config.json", {})
+        config["teams"]["operator_chat_id"] = "operator-zach-chat"
+        write_json_atomic(self.home / "config.json", config)
+        self.decide_all()
+
+        def stage_notice(payload: dict) -> None:
+            create_operator_notice(self.home, "wg1", str(payload["manifest_hash"]), "Mila")
+
+        app = ReviewApplication(
+            "wg1",
+            wg_dir(self.home, "wg1"),
+            self.batch["review_token"],
+            self.batch["batch_fingerprint"],
+            self.batch["submissions"],
+            SKILL_ROOT / "assets" / "review.css",
+            output_label="Output/WG1. AI and Health",
+            folder_url="https://drive.google.com/drive/folders/output-folder-01-abcdefghij",
+            stage_package=lambda: prepare_package(self.home, "wg1"),
+            approve_package=lambda manifest_hash, approved_by, note: approve(
+                self.home, "wg1", "package", manifest_hash, approved_by, note
+            ),
+            clear_package=lambda: clear_generate(self.home, "wg1"),
+            generate_notice=stage_notice,
+        )
+        app.generate()
+
+        notice = operator_notice_status(self.home, "wg1")
+        self.assertTrue(notice["pending"])
+        self.assertEqual(notice["chat_id"], "operator-zach-chat")
+        self.assertEqual(notice["recipient"], "Zach")
+        self.assertIn("Mila completed the WG1 review", notice["message"])
+        self.assertIn("2 accepted", notice["message"])
+        self.assertEqual(len(scan(self.home)["notices"]), 1)
+
+        receipt = record_operator_message(self.home, "wg1", "operator-message-1")
+        self.assertEqual(receipt["message_id"], "operator-message-1")
+        self.assertTrue(operator_notice_status(self.home, "wg1")["sent"])
+        self.assertEqual(scan(self.home)["notices"], [])
 
     def test_review_page_is_neutral_and_has_no_reviewer_name(self) -> None:
         page = (wg_dir(self.home, "wg1") / "review.html").read_text(encoding="utf-8")
@@ -551,6 +617,33 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result["phase"], "awaiting_review")
         self.assertEqual(result["review_manifest_hash"], self.manifest["manifest_hash"])
         self.assertEqual(result["submission_count"], 3)
+
+    def test_review_and_operator_notices_sync_without_duplicate_sends(self) -> None:
+        remote = self.make_state_remote()
+        cfp_sync.configure(self.home, str(remote), "Zach", "main", str(self.home / "shared"))
+        self.assertTrue(cfp_sync.publish(self.home, "Publish initial batch")["ok"])
+
+        second_home = Path(self.temp.name) / "mila-home"
+        init_config(second_home)
+        cfp_sync.configure(
+            second_home,
+            str(remote),
+            "Mila",
+            "main",
+            str(second_home / "shared"),
+            watcher=False,
+        )
+        self.assertIsNotNone(cfp_sync.adopt_batch(second_home, "wg1", None))
+        imported_review = review_notice_status(second_home, "wg1")
+        self.assertFalse(imported_review["pending"])
+        self.assertTrue(imported_review["owned_elsewhere"])
+
+        self.decide_all()
+        manifest = prepare_package(self.home, "wg1")
+        create_operator_notice(self.home, "wg1", manifest["manifest_hash"], "Mila")
+        self.assertTrue(cfp_sync.publish(self.home, "Publish operator notice")["ok"])
+        self.assertTrue(cfp_sync.pull(second_home)["ok"])
+        self.assertTrue(operator_notice_status(second_home, "wg1")["pending"])
 
     def test_run_week_adopts_shared_batch_without_a_local_csv(self) -> None:
         remote = self.make_state_remote()

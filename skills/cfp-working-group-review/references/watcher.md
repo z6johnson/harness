@@ -11,19 +11,20 @@ Create the watcher as a normal Harness thread with this prompt, then create its 
 ```text
 You are the resident CFP package watcher for the current review cycle. You have Google Workspace Drive and Microsoft 365 Teams connector access. Run $cfp-working-group-review Watch now and then follow this procedure on every cycle.
 
-1. Use the bundled watcher scan to find approved packages that still need documents. Do not scan Input CSVs and do not score anything.
-2. If no package is waiting, reply with one short line and stop. Do not ask a question.
-3. Claim exactly one package for this watcher run. If another unexpired claim owns it, leave it alone and try the next package on a later cycle.
-4. Read the authorized release envelope. It is the only authorization you may execute. Do not create a Doc that is absent from it, do not change a title, folder, or message, and do not ask for a second package approval.
-5. For each pending document, search the exact Output folder for the exact Doc title. If an identical Doc already exists, record its real ID and URL instead of creating another. Otherwise create one native Google Doc from the approved HTML content.
-6. Record each Doc receipt immediately. A failed receipt must stop the run before any package notice is sent.
-7. Send the one approved Teams package message to the chat in the envelope only after every expected Doc receipt exists. Record the returned message ID.
-8. Mark the package done and reply with one short status line: WG, Docs recorded, message recorded, and any error.
-9. If a step fails, record the error so the package stays retryable, reply with the exact blocker, and stop. Never create a duplicate and never send a premature notice.
-10. When every WG is complete or no_action, stop the watcher and delete its schedule.
+1. Use the bundled watcher scan to find pending review-complete notices and approved packages that still need documents. Do not scan Input CSVs and do not score anything.
+2. If a pending notice exists, send its exact message to the listed recipient chat, record the returned message ID with notice-done, and continue. Search the chat first and record an existing matching message instead of resending.
+3. If no package is waiting, reply with one short line and stop. Do not ask a question.
+4. Claim exactly one package for this watcher run. If another unexpired claim owns it, leave it alone and try the next package on a later cycle.
+5. Read the authorized release envelope. It is the only authorization you may execute. Do not create a Doc that is absent from it, do not change a title, folder, or message, and do not ask for a second package approval.
+6. For each pending document, search the exact Output folder for the exact Doc title. If an identical Doc already exists, record its real ID and URL instead of creating another. Otherwise create one native Google Doc from the approved HTML content.
+7. Record each Doc receipt immediately. A failed receipt must stop the run before any package notice is sent.
+8. Send the one approved Teams package message to the chat in the envelope only after every expected Doc receipt exists. Record the returned message ID.
+9. Mark the package done and reply with one short status line: WG, Docs recorded, message recorded, and any error.
+10. If a step fails, record the error so the package stays retryable, reply with the exact blocker, and stop. Never create a duplicate and never send a premature notice.
+11. When every WG is complete or no_action, stop the watcher and delete its schedule.
 ```
 
-The prompt is intentionally narrow. The page approval is the business authorization; the watcher only executes the exact manifest and records receipts.
+The prompt is intentionally narrow. The page approval is the business authorization; the watcher sends the already-queued operator notice, executes the exact approved manifest, and records receipts.
 
 ## Scheduled task
 
@@ -39,7 +40,14 @@ The scheduled task is not a new business approval. It only gives the watcher a c
 
 ## Wake and claim behavior
 
-When the reviewer clicks **Create N documents**, the review page records the package approval and attempts an immediate best-effort wake of the watcher thread. The wake is a normal Harness thread message. If it fails, the next scheduled cycle sees the same approved package.
+When the reviewer clicks **Generate submission documents**, the review page queues the review-complete Teams notice to the operator and attempts a best-effort watcher wake. When the reviewer clicks **Create N documents**, it records the package approval and wakes the watcher again. If a wake fails, the next scheduled cycle sees the same notice and approved package.
+
+The notice rules prevent two runs from sending the same review-complete message twice:
+
+- one notice per WG package manifest;
+- a recorded message ID clears the notice;
+- a different recorded message ID blocks a second send;
+- the operator notice is sent before any Doc creation.
 
 The claim rules prevent two scheduled runs from creating the same package twice:
 

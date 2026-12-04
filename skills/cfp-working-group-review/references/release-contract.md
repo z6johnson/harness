@@ -1,21 +1,25 @@
 # Approval And Release Contract
 
-## One business approval per external stage
+## One package approval, two automatic notices
 
-The workflow has two external stages in a weekly cycle:
+The workflow has one business approval in a weekly cycle: the package release that creates accepted Google Docs and sends the package notice for a WG. It covers the complete package manifest, not an individual submission, Doc, or connector call.
 
-1. The review notice that sends the review link for a WG.
-2. The package release that creates accepted Google Docs and sends the package notice for a WG.
+Two notices are policy-authorized and do not ask for a separate business approval:
 
-Each stage gets exactly one business approval per WG. That approval covers the complete stage manifest, not an individual submission, Doc, or connector call.
+1. The new-CSV Teams notice to the reviewer, sent once by the device that prepared the batch.
+2. The review-complete Teams notice to the operator, queued when the reviewer clicks **Generate submission documents** and sent once by the package-owning device.
 
-The review-notice approval is recorded in chat. The package approval is recorded by the review page from the reviewer's **Create N documents** click. The page is the approval surface for the package; chat does not ask for a second package approval.
+The package approval is recorded by the review page from the reviewer's **Create N documents** click. The page is the approval surface for the package; chat does not ask for a second package approval.
+
+The review-stage manifest and its actions are still recorded for audit. The skill writes an automatic review approval bound to that manifest when it creates a new-CSV notice, so the notice can be sent without a chat approval round trip.
 
 The manifests use the built-in workspace map: the correct named Input or Output folder for the WG and Mila's verified Teams 1:1 chat. Folder and chat setup are not part of the approval request.
 
 ## What each approval covers
 
-The review-stage manifest contains the WG, review URL, page hash, Teams chat ID, exact message, and the review-send action.
+The review-stage manifest contains the WG, review URL, page hash, Teams chat ID, exact new-CSV message, and the review-send action.
+
+The operator notice contains the WG, reviewer, reviewed and accepted counts, Output folder, Teams chat ID, and exact message. It is informational and authorizes no Doc creation.
 
 The package manifest contains the WG, batch fingerprint, model plan, Output folder, accepted Doc titles and content hashes, Teams chat ID, exact package message, and every package action. The `manifest_hash` is a SHA-256 over the canonical manifest content.
 
@@ -28,13 +32,13 @@ The page generation request records both the `manifest_hash` and a `decisions_ha
 
 Changing a decision, title, content, folder, chat, message, or model plan changes the hash and invalidates an earlier approval.
 
-An all-rejected WG produces a no-action result with no documents, no Teams message, and no actions. It completes without a package approval.
+An all-rejected WG produces a no-action result with no documents and no package Teams message. It still queues one review-complete notice to the operator, then completes without a package approval.
 
 ## Page generation and approval
 
 The reviewer finishes at the bottom of the review page:
 
-1. **Generate submission documents** stages the accepted submissions, writes the exact manifest, and records a generation request. It is unavailable until every submission has a decision.
+1. **Generate submission documents** stages the accepted submissions, writes the exact manifest, and records a generation request. It is unavailable until every submission has a decision. It also queues the review-complete notice to the operator.
 2. The page shows the accepted count, destination Output folder, and manifest hash.
 3. **Create N documents** records the package approval with `approved_by: Reviewer (review page)` and then attempts an immediate best-effort watcher wake.
 4. Decisions lock at generation. **Cancel** before approval clears the request, manifest, staged content, and watch state, and unlocks the decisions.
@@ -50,7 +54,7 @@ These checks are part of the skill, not merely instructions to the agent. An app
 
 ## External actions
 
-After approval, the resident watcher executes only the actions in the authorized release envelope:
+Before package work, the resident watcher sends any pending review-complete notice to the operator and records its message ID. After approval, it executes only the actions in the authorized release envelope:
 
 - Google Drive: search the approved Output folder by exact title, then create a native Google Doc from the approved HTML title and content.
 - Teams: send the approved package message text to the approved chat.

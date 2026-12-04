@@ -162,6 +162,8 @@ def clear_generate(home: Path, wg: str) -> dict[str, Any]:
         package_dir / "generate_request.json",
         package_dir / "manifest.json",
         package_dir / "watch.json",
+        package_dir / "operator_notice.json",
+        package_dir / "operator_receipt.json",
     ):
         if path.exists():
             path.unlink()
@@ -170,6 +172,8 @@ def clear_generate(home: Path, wg: str) -> dict[str, Any]:
     if docs_dir.exists():
         shutil.rmtree(docs_dir)
         removed.append("docs/")
+    if cfp_sync.enabled(home):
+        _publish_state(home, f"Clear {wg} generation request")
     return {"ok": True, "working_group": wg, "cleared": removed}
 
 
@@ -322,6 +326,29 @@ def _scores_for_ids(raw_scores: Any, ids: set[str]) -> Any:
     return limited
 
 
+def review_notice_status(home: Path, wg: str) -> dict[str, Any]:
+    """Describe the automatic new-CSV Teams notice and whether this device should send it."""
+
+    directory = wg_dir(home, wg)
+    notice = load_json(directory / "review" / "notice.json", {})
+    if not isinstance(notice, dict) or not notice.get("manifest_hash"):
+        return {}
+    receipt = load_json(directory / "review" / "receipt.json", {})
+    receipt = receipt if isinstance(receipt, dict) else {}
+    sent = bool(
+        notice.get("status") == "sent"
+        or (receipt.get("manifest_hash") == notice.get("manifest_hash") and receipt.get("message_id"))
+    )
+    reviewer = (cfp_sync.sync_settings(home)["reviewer"] or "local") if cfp_sync.enabled(home) else "local"
+    prepared_by = str(notice.get("prepared_by", "")).strip() or reviewer
+    return {
+        **notice,
+        "sent": sent,
+        "pending": not sent and prepared_by == reviewer,
+        "owned_elsewhere": not sent and prepared_by != reviewer,
+    }
+
+
 def prepare_review(home: Path, wg: str, csv_path: Path, scores_path: Path, new_batch: bool) -> dict[str, Any]:
     meta = wg_meta(wg)
     submissions_raw, csv_meta, carried = load_new_submissions(home, wg, csv_path)
@@ -368,10 +395,14 @@ def prepare_review(home: Path, wg: str, csv_path: Path, scores_path: Path, new_b
     token = token or secrets.token_urlsafe(24)
     review_url = f"{base_url}/r/{token}/"
     folder_link = folder_url(input_folder_id)
-    message_lines = [f"{meta['code']} review is ready for {len(submissions)} new submissions."]
-    if carried:
-        message_lines.append(f"{len(carried)} previously reviewed submissions were skipped.")
-    message_lines.extend([f"Open the {meta['code']} review: {review_url}", f"Source folder: {folder_link}"])
+    review_recipient = str(teams.get("review_recipient", "")).strip() or "the reviewer"
+    message_lines = [
+        f"A new {meta['code']} CSV was uploaded: {csv_meta['csv_name']}.",
+        f"Open the {meta['code']} review: {review_url}",
+        f"{len(submissions)} new submissions"
+        + (f"; {len(carried)} previously reviewed submissions were skipped." if carried else "."),
+        f"Source folder: {folder_link}",
+    ]
     message = _teams_message_lines(message_lines)
     core = {
         "schema_version": 1,
@@ -399,6 +430,50 @@ def prepare_review(home: Path, wg: str, csv_path: Path, scores_path: Path, new_b
     if isinstance(previous_approval, dict) and previous_approval.get("manifest_hash") not in {None, manifest_hash}:
         (directory / "review" / "approval.json").unlink(missing_ok=True)
         (directory / "review" / "receipt.json").unlink(missing_ok=True)
+
+    # A new CSV authorizes one review notice to the reviewer. The package
+    # approval remains a separate human gate before any Doc is created.
+    review_approval = {
+        "schema_version": 1,
+        "stage": "review",
+        "working_group": wg,
+        "manifest_hash": manifest_hash,
+        "approved_by": "Automatic new-CSV notice",
+        "approved_at": utc_now(),
+        "note": "Auto-approved by the new-CSV Teams notification rule.",
+        "action_count": len(manifest.get("actions", [])),
+        "approval_prompt": manifest.get("approval_prompt", ""),
+        "automatic": True,
+    }
+    write_json_atomic(directory / "review" / "approval.json", review_approval)
+
+    receipt = load_json(directory / "review" / "receipt.json", {})
+    receipt = receipt if isinstance(receipt, dict) else {}
+    notice_done = receipt.get("manifest_hash") == manifest_hash and bool(receipt.get("message_id"))
+    reviewer = (cfp_sync.sync_settings(home)["reviewer"] or "local") if cfp_sync.enabled(home) else "local"
+    existing_notice = load_json(directory / "review" / "notice.json", {})
+    existing_notice = existing_notice if isinstance(existing_notice, dict) else {}
+    same_notice_batch = existing_notice.get("batch_fingerprint") == fingerprint
+    prepared_by = (
+        str(existing_notice.get("prepared_by", "")).strip() if same_notice_batch else ""
+    ) or reviewer
+    write_json_atomic(
+        directory / "review" / "notice.json",
+        {
+            "schema_version": 1,
+            "kind": "review_new_csv",
+            "working_group": wg,
+            "batch_fingerprint": fingerprint,
+            "manifest_hash": manifest_hash,
+            "chat_id": chat_id,
+            "recipient": review_recipient,
+            "message": message,
+            "status": "sent" if notice_done else "pending",
+            "prepared_by": prepared_by,
+            "created_at": existing_notice.get("created_at", utc_now()),
+            "updated_at": utc_now(),
+        },
+    )
 
     write_json_atomic(
         batch_path,
@@ -442,6 +517,65 @@ def require_batch(home: Path, wg: str) -> dict[str, Any]:
     if not isinstance(batch, dict) or not batch.get("batch_fingerprint"):
         raise ValueError(f"No prepared review batch for {wg}. Run prepare-review first.")
     return batch
+
+
+def create_operator_notice(
+    home: Path,
+    wg: str,
+    manifest_hash: str,
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Stage the review-complete notice to the operator when Generate is clicked."""
+
+    meta = wg_meta(wg)
+    directory = wg_dir(home, wg)
+    manifest = load_json(directory / "package" / "manifest.json", {})
+    if not isinstance(manifest, dict) or manifest.get("manifest_hash") != manifest_hash:
+        raise ValueError("The generate request does not match the current package manifest.")
+    config = require_config(home)
+    teams = config.get("teams", {}) if isinstance(config.get("teams"), dict) else {}
+    chat_id = str(teams.get("operator_chat_id", "")).strip()
+    recipient = str(teams.get("operator_recipient", "")).strip() or "the operator"
+    if not chat_id:
+        return {"ok": False, "error": "teams.operator_chat_id is required for the review-complete notice."}
+    reviewed = int(manifest.get("reviewed_submission_count", 0) or 0)
+    accepted = int(manifest.get("accepted_submission_count", 0) or 0)
+    no_action = bool(manifest.get("no_action"))
+    actor = requested_by.strip() or "The reviewer"
+    if no_action:
+        message = _teams_message_lines(
+            [
+                f"{actor} completed the {meta['code']} review: {reviewed} submissions reviewed, none accepted.",
+                f"{meta['code']} is complete with no documents.",
+            ]
+        )
+    else:
+        message = _teams_message_lines(
+            [
+                f"{actor} completed the {meta['code']} review: {reviewed} submissions reviewed, {accepted} accepted.",
+                "Submission documents are staged and waiting for package approval.",
+                f"Open the output folder: {manifest.get('folder_url', '')}",
+            ]
+        )
+    receipt = load_json(directory / "package" / "operator_receipt.json", {})
+    receipt = receipt if isinstance(receipt, dict) else {}
+    sent = receipt.get("manifest_hash") == manifest_hash and bool(receipt.get("message_id"))
+    notice = {
+        "schema_version": 1,
+        "kind": "operator_review_complete",
+        "working_group": wg,
+        "batch_fingerprint": manifest.get("batch_fingerprint", ""),
+        "manifest_hash": manifest_hash,
+        "chat_id": chat_id,
+        "recipient": recipient,
+        "message": message,
+        "status": "sent" if sent else "pending",
+        "requested_by": requested_by.strip(),
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+    }
+    write_json_atomic(directory / "package" / "operator_notice.json", notice)
+    return {"ok": True, **notice}
 
 
 def prepare_package(home: Path, wg: str) -> dict[str, Any]:
@@ -833,6 +967,8 @@ def status(home: Path, wg: str | None) -> dict[str, Any]:
             "documents_recorded": documents_recorded,
             "documents_expected": documents_expected,
             "watch": watch if isinstance(watch, dict) else {},
+            "review_notice": review_notice_status(home, key),
+            "operator_notice": load_json(directory / "package" / "operator_notice.json", {}),
             "complete": complete,
             "no_action": no_action,
         }
@@ -925,7 +1061,8 @@ def run_week(
                     "review_manifest_hash": shared["manifest_hash"],
                     "review_message": shared.get("teams", {}).get("message", ""),
                     "review_approval_prompt": shared.get("approval_prompt", ""),
-                    "next": "This device adopted the shared batch. Open the review link served by this device.",
+                    "review_notice": review_notice_status(home, wg),
+                    "next": "This device adopted the shared batch. Do not send a second review notice. Open the review link served by this device.",
                 }
                 continue
 
@@ -1036,12 +1173,13 @@ def run_week(
             "review_manifest_hash": review_manifest["manifest_hash"],
             "review_message": review_manifest["teams"]["message"],
             "review_approval_prompt": review_manifest["approval_prompt"],
+            "review_notice": review_notice_status(home, wg),
             "progress": progress,
         }
         if progress["awaiting"]:
             result.update({
                 "phase": "awaiting_review",
-                "next": "Send the review link after its one approval. The page generates the package when every submission is decided.",
+                "next": "Send the automatic new-CSV notice to the reviewer once and record its message ID. The page generates the package when every submission is decided.",
             })
         else:
             request = load_json(directory / "package" / "generate_request.json", {})
@@ -1287,6 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_folder_id = str(group.get("output_folder_id", "")).strip()
                 folder_name = str(group.get("folder_name", "")).strip() or f"{group.get('code', '')}. {group.get('name', '')}"
                 from cfp_watch import notify as notify_watcher
+                from cfp_watch import notify_operator
 
                 def stage(wg_key: str = wg) -> dict[str, Any]:
                     return prepare_package(home, wg_key)
@@ -1305,6 +1444,24 @@ def main(argv: list[str] | None = None) -> int:
                 def wake_watcher(wg_key: str, manifest_hash: str) -> None:
                     notify_watcher(home, wg_key, manifest_hash)
 
+                requested_by = cfp_sync.sync_settings(home)["reviewer"] if cfp_sync.enabled(home) else ""
+
+                def generate_notice(
+                    payload: dict[str, Any],
+                    wg_key: str = wg,
+                    reviewer: str = requested_by,
+                ) -> None:
+                    notice = create_operator_notice(
+                        home,
+                        wg_key,
+                        str(payload.get("manifest_hash", "")),
+                        reviewer,
+                    )
+                    if not notice.get("ok"):
+                        raise ValueError(notice.get("error", "Could not stage the operator notice."))
+                    _publish_state(home, f"Stage {wg_key} operator notice")
+                    notify_operator(home, wg_key, str(payload.get("manifest_hash", "")))
+
                 apps.append(
                     ReviewApplication(
                         wg,
@@ -1319,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
                         approve_package=approve_stage,
                         clear_package=clear_stage,
                         watcher_notify=wake_watcher,
+                        generate_notice=generate_notice,
                         excluded=batch.get("excluded", []),
                     )
                 )

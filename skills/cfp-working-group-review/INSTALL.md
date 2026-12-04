@@ -18,7 +18,7 @@ The skill is self-contained. Its Drive folder IDs, both Teams chat IDs, the scor
 | Requirement | Access | Why |
 |---|---|---|
 | Google Workspace | Drive read and write | Read the Input CSVs and create Docs in Output. |
-| Microsoft 365 | Teams chat read and write | Send the review link, the package notice, and the watcher wake. |
+| Microsoft 365 | Teams chat read and write | Send the new-CSV notice to Mila, the review-complete notice to Zach, the package notice, and the watcher wake. |
 | Model catalog | `reasoning-high` and `flash` model types | Score with the required high-reasoning type and format titles with the required flash type. |
 | Harness scheduled tasks | Create a recurring task bound to a thread | Keep the resident package watcher checking for page-approved packages. |
 
@@ -50,7 +50,7 @@ Each device still serves its own local page. Send each reviewer the link for the
 
 ## 4. Let the review cycle start the watcher
 
-The normal **Review this week** action creates one resident watcher thread for the cycle on the package-owning device, with Google and Teams connector access, and a recurring scheduled task every 60 seconds. A review-only device never creates a watcher, even if asked to. It registers the thread and schedule in private local state. A page approval wakes the watcher; the schedule is the fallback.
+The normal **Review this week** action creates one resident watcher thread for the cycle on the package-owning device, with Google and Teams connector access, and a recurring scheduled task every 60 seconds. A review-only device never creates a watcher, even if asked to. It registers the thread and schedule in private local state. A Generate click or package approval wakes the watcher; the schedule is the fallback.
 
 If the watcher stops or the thread is lost, say:
 
@@ -62,7 +62,7 @@ The action starts or repairs the watcher and processes any approved package imme
 
 ## 5. Generate documents from the review page
 
-There is no calendar-day package trigger. When every submission in a WG is decided, the bottom of that WG's review page offers **Generate submission documents**. That stages the accepted submissions and the exact manifest. The reviewer confirms with **Create N documents**, which records the one package approval and wakes the watcher. If nothing was accepted, the control reads **Complete with no documents** and no approval is needed.
+There is no calendar-day package trigger. When every submission in a WG is decided, the bottom of that WG's review page offers **Generate submission documents**. That stages the accepted submissions, the exact manifest, and one review-complete Teams notice to Zach. The reviewer confirms with **Create N documents**, which records the one package approval and wakes the watcher. If nothing was accepted, the control reads **Complete with no documents**, sends Zach the same review-complete notice, and needs no package approval.
 
 ## 6. Know where things live
 

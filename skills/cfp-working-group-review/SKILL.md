@@ -38,9 +38,9 @@ Do not ask the operator to choose a working group unless they ask to limit the r
 6. For a WG that needs scoring, create the five-criterion scoring template for the new rows only, record the model plan, and score them according to [references/scoring.md](references/scoring.md). Write the completed scores privately.
 7. Validate every score. Then render one review page per WG for the new rows and advance each WG to `awaiting_review`. If every row was already reviewed, report `no_new` and build no page.
 8. Serve all prepared review pages from one local review server with a distinct token per WG, and start or refresh the resident package watcher.
-9. Present the WG names, new-submission counts, skipped counts, exact Teams messages, manifest hashes, and model plan. Label the stage **Review page ready - waiting for approval to send the notice**, so it is not mistaken for a sent notice. Request the review-message approval, send only after it is recorded, and record the returned message IDs.
+9. Present the WG names, new-submission counts, skipped counts, exact Teams messages, manifest hashes, and model plan. Send the automatic new-CSV Teams notice to the reviewer once, record the returned message ID, and never send a duplicate for the same batch.
 10. During review, make no Docs. Wait for Mila's binary decisions. She generates the package from the bottom of the review page when every submission is decided.
-11. The review page stages only accepted submissions and records the one package approval against the exact manifest hash. The resident watcher executes only that approved manifest: it creates each Doc, records every receipt, sends the one package Teams message, and records its ID.
+11. The review page stages only accepted submissions. That Generate click queues a review-complete Teams notice to the operator. The reviewer then records the one package approval against the exact manifest hash. The resident watcher sends the operator notice, executes only the approved manifest, creates each Doc, records every receipt, sends the one package Teams message, and records its ID.
 
 The review gate is asynchronous. The watcher runs on its own schedule, so the operator does not return to chat to start a package.
 
@@ -65,9 +65,10 @@ The watcher is a dedicated Harness agent thread with normal Google and Teams con
 
 1. Start one watcher thread for the review cycle with the prompt in [references/watcher.md](references/watcher.md).
 2. In that thread, create a recurring Harness scheduled task every 60 seconds, bound to the watcher thread, using the same watcher prompt. Record the watcher thread and schedule IDs through the bundled watcher registration.
-3. The watcher scans for package approvals recorded by the review page. It claims one package at a time, executes only the authorized release envelope, creates the Google Docs, records each Doc, sends the package notice, and marks the watch complete.
-4. A page approval also attempts an immediate best-effort wake of the watcher thread. If the wake cannot be delivered, the next scheduled cycle picks up the same approved package.
-5. Stop and delete the watcher schedule after every WG is complete or `no_action`.
+3. The watcher scans for pending review-complete notices and approved packages. It sends any pending notice to the operator's Teams chat and records the message ID before package work.
+4. The watcher claims one package at a time, executes only the authorized release envelope, creates the Google Docs, records each Doc, sends the package notice, and marks the watch complete.
+5. A Generate or package approval also attempts an immediate best-effort wake of the watcher thread. If the wake cannot be delivered, the next scheduled cycle picks up the same work.
+6. Stop and delete the watcher schedule after every WG is complete or `no_action`.
 
 The watcher must never create a Doc without a matching page approval, never send the package notice before every Doc receipt exists, and never create a second Doc for a submission that already has a receipt. It may resume a failed package from its recorded receipts.
 
@@ -127,7 +128,7 @@ Decisions:
 
 The optional note is the reviewer's explanation, especially for an override.
 
-At the bottom of the page, **Generate submission documents** becomes available only when every submission is decided. It stages only accepted submissions and shows the exact accepted count, destination Output folder, and manifest hash. The reviewer confirms with **Create N documents**. That click records the one package approval. Decisions lock at that point; **Cancel** before approval clears the staged package and unlocks them.
+At the bottom of the page, **Generate submission documents** becomes available only when every submission is decided. It stages only accepted submissions and shows the exact accepted count, destination Output folder, and manifest hash. The same click queues a review-complete Teams notice to Zach, naming the reviewer, counts, and Output folder. The reviewer confirms with **Create N documents**. That click records the one package approval. Decisions lock at that point; **Cancel** before approval clears the staged package and its operator notice, and unlocks them.
 
 If no submission was accepted, the control reads **Complete with no documents**. It closes the WG as `no_action` without creating a Doc, sending a package message, or asking for approval.
 
@@ -142,6 +143,7 @@ An all-rejected WG is complete as soon as it becomes `no_action`. Do not create 
 - If the watcher is stopped, start it again with **Watch**; it resumes from recorded claims and receipts.
 - If a release is interrupted, search by exact title and reconcile receipts before retrying. Do not create a duplicate.
 - If a Teams send succeeds but recording fails, inspect the destination chat and record the real message ID; do not resend.
+- A new-CSV notice is sent once per batch by the device that prepared it. If the batch was adopted from shared state, do not send another notice. A review-complete notice is sent once by the package-owning device.
 - If an unapproved generation request is stale, cancel it from the review page or use **Fix** to clear it before changing a decision.
 - A changed CSV in an open review blocks the run. Offer to finish the review or deliberately start a new batch.
 - Re-running the same action with unchanged input is deterministic and preserves review tokens, decisions, approvals, and receipts.

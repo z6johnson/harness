@@ -77,7 +77,7 @@ The local check does not prove that Drive permissions still allow writes, that t
 
 The review browser serves HTTP and binds to the Harness review host. For a reviewer using the same computer, a dotted host such as `http://review.localhost:8765` is the default. A bare `localhost` or an IP address is not reliably clickable in Teams.
 
-For another device on the same network, the review host must be reachable from that device. For a public or remote reviewer, use a deliberate TLS reverse proxy and an HTTPS origin. Changing the review URL invalidates the review manifest, so Harness must prepare the page and ask for a new review-stage approval.
+For another device on the same network, the review host must be reachable from that device. For a public or remote reviewer, use a deliberate TLS reverse proxy and an HTTPS origin. Changing the review URL invalidates the review manifest, so Harness must prepare the page and send one new new-CSV notice.
 
 ## Expected warnings
 

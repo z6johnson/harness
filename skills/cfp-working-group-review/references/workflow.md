@@ -14,7 +14,7 @@ UCOP Excel --manual export and upload--> Input/WGx. <WG name> CSV
                                                     v
                                    one review page per WG
                                                     |
-                                         review-stage approval in chat
+                                   automatic Teams notice to Mila
                                                     |
                                                     v
                                          Mila Accept / Reject
@@ -35,7 +35,7 @@ UCOP Excel --manual export and upload--> Input/WGx. <WG name> CSV
 
 ## Roles
 
-- The operator exports the Monday CSVs, invokes the Harness action, and approves the review notice in chat.
+- The operator exports the Monday CSVs and invokes the Harness action; the skill sends the new-CSV notice automatically.
 - Mila opens the review link, selects Accept or Reject, and uses the bottom package control when every submission is decided. She does not edit scores, choose folders, or export decisions.
 - The skill checks the environment, resolves and records the model plan, reads the Input folders, scores submissions in delegated child tasks, validates decisions, and prepares pages.
 - The resident watcher, a dedicated Harness agent thread with Google and Teams connector access, executes only page-approved packages and records every external result.
@@ -67,7 +67,7 @@ Each WG keeps its own CSV, scores, review page, decisions, package manifest, pag
 7. Harness scores every new submission in a delegated child task whose target is exactly the resolved scoring binding. A separate delegated child task with the exact formatting binding produces each title and subtitle.
 8. Harness validates every score against the recorded plan and renders one review page per WG for the new rows.
 9. Prepared WGs advance to `awaiting_review`. A WG whose CSV contains only rows that were already reviewed reports `no_new` and gets no review page.
-10. Harness starts the review browser and the resident watcher, then presents the WG summaries, new-submission counts, skipped counts, review links, Teams messages, model plan, and one review-stage approval per WG.
+10. Harness starts the review browser and the resident watcher, sends one automatic new-CSV Teams notice per prepared WG, records each message ID, and presents the WG summaries, new-submission counts, skipped counts, review links, Teams messages, model plan, and notice state.
 
 The review browser stays local and remains available while Mila works. Review URLs contain random tokens. Share a token only with its intended reviewer.
 

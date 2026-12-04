@@ -170,13 +170,24 @@ def _export_batch(home: Path, wg: str, checkout: Path, reviewer: str) -> str | N
     _copy_file(local / "batch.json", destination / "batch.json")
     _copy_file(local / "scores.json", destination / "scores.json")
     _copy_file(local / "review" / "manifest.json", destination / "review" / "manifest.json")
+    for name in ("notice.json", "receipt.json"):
+        _copy_file(local / "review" / name, destination / "review" / name)
     conflict_source = local / "sync_conflicts.json"
     conflict_target = destination / "sync_conflicts.json"
     if conflict_source.is_file():
         _copy_file(conflict_source, conflict_target)
     elif conflict_target.exists():
         conflict_target.unlink()
-    for name in ("manifest.json", "generate_request.json", "approval.json", "receipt.json", "receipts.json", "watch.json"):
+    for name in (
+        "manifest.json",
+        "generate_request.json",
+        "approval.json",
+        "receipt.json",
+        "receipts.json",
+        "watch.json",
+        "operator_notice.json",
+        "operator_receipt.json",
+    ):
         _copy_file(local / "package" / name, destination / "package" / name)
     docs = local / "package" / "docs"
     if docs.is_dir():
@@ -392,6 +403,11 @@ def _import_batch(home: Path, wg: str, source: Path) -> dict[str, Any]:
         _copy_file(source / "scores.json", local / "scores.json")
         _copy_file(source / "review" / "manifest.json", local / "review" / "manifest.json")
 
+    for name in ("notice.json", "receipt.json"):
+        source_file = source / "review" / name
+        if source_file.is_file() and not (local / "review" / name).exists():
+            _copy_file(source_file, local / "review" / name)
+
     decisions = load_json(local / "decisions.json", {})
     decisions = decisions if isinstance(decisions, dict) else {}
     remote_decisions: dict[str, Any] = {}
@@ -436,7 +452,7 @@ def _import_batch(home: Path, wg: str, source: Path) -> dict[str, Any]:
         else:
             _copy_file(remote_package / "approval.json", local_package / "approval.json")
 
-    for name in ("generate_request.json", "receipt.json"):
+    for name in ("generate_request.json", "receipt.json", "operator_notice.json", "operator_receipt.json"):
         if not (local_package / name).exists():
             _copy_file(remote_package / name, local_package / name)
     for name in ("receipts.json", "watch.json"):

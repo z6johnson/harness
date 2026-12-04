@@ -54,12 +54,12 @@ For each working group with a new CSV, the skill produces:
 
 1. A scored batch with the AI triage visible.
 2. One tokenized review page for that WG.
-3. One Teams review notice, sent after the review-stage approval, with a clickable review link and the source Input folder link.
+3. One automatic Teams new-CSV notice to Mila, sent once when the batch is prepared, with a clickable review link and the source Input folder link.
 4. A complete set of binary reviewer decisions.
 5. For a WG with accepted submissions, one Google Doc per accepted submission in that WG's Output folder.
-6. One Teams package notice, sent after all Doc receipts exist, with a link to the WG's Output folder.
+6. One Teams review-complete notice to Zach when the reviewer clicks **Generate submission documents**, followed by one Teams package notice after all Doc receipts exist.
 
-If every submission in a WG is rejected, that WG ends as `no_action`. It creates no Google Doc, sends no package notice, and asks for no package approval.
+If every submission in a WG is rejected, that WG ends as `no_action`. It creates no Google Doc and sends no package notice. It still sends Zach one review-complete notice and asks for no package approval.
 
 No Google Doc exists before every submission in its WG has been reviewed and the reviewer has generated and approved the package from the page.
 
@@ -82,7 +82,7 @@ In Harness, open `Settings > Plugins` and confirm:
 - Google Workspace is connected with Drive read and write access.
 - Microsoft 365 is connected with Teams chat read and write access.
 
-The Google connection reads the Input folders and creates Docs in the Output folders. The Teams connection sends the approved review and package notices.
+The Google connection reads the Input folders and creates Docs in the Output folders. The Teams connection sends the new-CSV notice to Mila, the review-complete notice to Zach, and the approved package notice.
 
 Harness also needs its model catalog to offer the `reasoning-high` and `flash` model types, and its scheduled-task capability must be available for the resident watcher. The first **Review this week** action checks the environment and reports a blocker before any external write if a required capability is missing.
 
@@ -124,8 +124,8 @@ From that one action, Harness:
 6. Scores every new submission against the five criteria in delegated child tasks that target the resolved scoring model.
 7. Validates the scores and prepares one review page per WG.
 8. Serves the review pages and starts or refreshes the resident package watcher.
-9. Shows the WG names, new-submission counts, skipped counts, review links, exact Teams messages, model plan, and approval summaries.
-10. Asks for one review-stage approval per WG before sending its Teams review notice.
+9. Shows the WG names, new-submission counts, skipped counts, review links, exact Teams messages, model plan, and notice state.
+10. Sends one automatic new-CSV Teams notice per prepared WG and records its message ID. An adopted shared batch is never announced twice.
 
 If an Input folder contains more than one plausible new CSV, Harness asks which file to use rather than guessing. If no new CSV is found, the action reports that and makes no review for that WG.
 
@@ -135,7 +135,7 @@ Harness also adds mandatory **Manual review** flags when the Work Email is missi
 
 Rows that cannot be scored are never dropped silently. If an export shifts columns so a row has no submission ID, no submitter name, or no proposal text, Harness lists that row and the reason in a short note at the top of the WG review page. Fix the export and upload a corrected CSV, or leave the row out of the week on purpose. A wholly unreadable CSV stops the run and names the bad rows instead of producing an empty review.
 
-Nothing is sent to Mila until the review-stage approval has been recorded. The Teams review notice contains the WG code, submission count, a clickable review URL, and the Input folder link.
+The new-CSV Teams notice is sent automatically once the batch is prepared. It names the CSV, gives the new and skipped counts, and includes a clickable review URL plus the Input folder link. The device that prepared the batch sends it; a device that adopted the shared batch does not send another.
 
 ### 3. Mila reviews
 
@@ -193,26 +193,27 @@ The optional note is useful when the reviewer overrides the AI or wants context 
 The package is not triggered by a calendar day or by a separate chat command. The reviewer finishes on the page.
 
 1. The bottom bar shows how many submissions remain undecided.
-2. When every submission is decided, **Generate submission documents** becomes available. It stages only accepted submissions and shows the exact accepted count, destination Output folder, and manifest hash.
+2. When every submission is decided, **Generate submission documents** becomes available. It stages only accepted submissions and shows the exact accepted count, destination Output folder, and manifest hash. The same click queues a review-complete Teams notice to Zach naming the reviewer, counts, and Output folder.
 3. The reviewer confirms with **Create N documents**. That click records the one package approval for that exact manifest and decision set.
-4. Decisions lock at generation. The reviewer can choose **Cancel** before approval to clear the staged package and unlock the decisions.
-5. If no submission was accepted, the button reads **Complete with no documents**. It closes the WG as `no_action` without a Doc, package message, or approval.
+4. Decisions lock at generation. The reviewer can choose **Cancel** before approval to clear the staged package and its operator notice, and unlock the decisions.
+5. If no submission was accepted, the button reads **Complete with no documents**. It closes the WG as `no_action` without a Doc or package message. Zach still receives one review-complete notice.
 
 The page polls the package state, so the bottom bar changes from ready, to requested, to approved, to complete without a refresh. The reviewer never sees or handles a manifest file.
 
 ### The package watcher
 
-The page approval wakes the resident package watcher, a dedicated Harness agent thread with Google and Teams connector access. If the immediate wake cannot be delivered, a recurring schedule checks again.
+Generate and package approval both wake the resident package watcher, a dedicated Harness agent thread with Google and Teams connector access. If the immediate wake cannot be delivered, a recurring schedule checks again.
 
 The watcher:
 
-1. Finds page-approved packages that still need documents.
-2. Claims one package at a time so two runs cannot duplicate work.
-3. Executes only the authorized release envelope.
-4. Searches the exact Output folder and exact Doc title before creating anything.
-5. Creates each missing native Google Doc and records its ID and URL.
-6. Sends the one package Teams message only after every expected Doc receipt exists.
-7. Marks the package complete and stops after every WG is complete or `no_action`.
+1. Finds pending review-complete notices and page-approved packages that still need documents.
+2. Sends the review-complete notice to Zach and records its message ID.
+3. Claims one package at a time so two runs cannot duplicate work.
+4. Executes only the authorized release envelope.
+5. Searches the exact Output folder and exact Doc title before creating anything.
+6. Creates each missing native Google Doc and records its ID and URL.
+7. Sends the one package Teams message only after every expected Doc receipt exists.
+8. Marks the package complete and stops after every WG is complete or `no_action`.
 
 [The resident watcher](references/watcher.md) has the exact thread prompt, schedule, claim, and recovery rules.
 
@@ -301,12 +302,7 @@ If one Doc fails, the package stops before the Teams notice. Use **Fix** to reco
 
 ## Approvals and connector prompts
 
-There are two business approval stages in a weekly cycle:
-
-1. The review notice that sends the review link for a WG.
-2. The package release that creates the accepted Docs and sends the package notice for a WG.
-
-The review-notice approval is recorded in chat. The package approval is recorded by the review page when the reviewer clicks **Create N documents**. It is bound to the exact manifest hash and decisions hash. An all-rejected WG has no package approval because there are no external actions to authorize.
+There is one business approval stage in a weekly cycle: the package release that creates the accepted Docs and sends the package notice for a WG. Two notices are policy-authorized and automatic: the new-CSV notice to Mila and the review-complete notice to Zach. The package approval is recorded by the review page when the reviewer clicks **Create N documents**. It is bound to the exact manifest hash and decisions hash. An all-rejected WG has no package approval because there are no Docs or package message to authorize; it still sends the review-complete notice.
 
 An approval is bound to the exact manifest. If a decision, Doc title or content, Output folder, Teams chat, Teams message, or model plan changes, the old approval is invalid and the page must stage the revised manifest again.
 
@@ -318,7 +314,7 @@ Harness may also ask you to confirm each Google or Teams write at the connector 
 
 Use **Fix**. The review link must use a dotted host such as `http://review.localhost:8765`. A bare `localhost` or an IP address may not render as clickable in Teams.
 
-After the link changes, Harness must prepare the review manifest again and ask for a new review-message approval.
+After the link changes, Harness must prepare the review manifest again and send one new new-CSV notice. Do not reuse the old one.
 
 ### A large CSV was cut off
 
@@ -370,7 +366,7 @@ Each review URL contains a random token. Share it only with the intended reviewe
 - [ ] Upload each CSV to its named Input folder.
 - [ ] Make sure the model types resolve and the watcher can start.
 - [ ] Say `$cfp-working-group-review Review this week` once.
-- [ ] Approve the review notice for each WG with a new CSV.
+- [ ] Send the automatic new-CSV notice once per WG with a new CSV and record its message ID.
 - [ ] Confirm the Teams review link is clickable.
 
 ### During review

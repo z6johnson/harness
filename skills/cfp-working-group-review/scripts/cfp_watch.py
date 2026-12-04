@@ -122,6 +122,119 @@ def package_dir(home: Path, wg: str) -> Path:
     return home / "state" / wg / "package"
 
 
+def operator_notice_path(home: Path, wg: str) -> Path:
+    return package_dir(home, wg) / "operator_notice.json"
+
+
+def operator_receipt_path(home: Path, wg: str) -> Path:
+    return package_dir(home, wg) / "operator_receipt.json"
+
+
+def operator_notice_status(home: Path, wg: str) -> dict[str, Any]:
+    notice = load_json(operator_notice_path(home, wg), {})
+    if not isinstance(notice, dict) or not notice.get("manifest_hash"):
+        return {}
+    receipt = load_json(operator_receipt_path(home, wg), {})
+    receipt = receipt if isinstance(receipt, dict) else {}
+    sent = bool(
+        notice.get("status") == "sent"
+        or (receipt.get("manifest_hash") == notice.get("manifest_hash") and receipt.get("message_id"))
+    )
+    return {**notice, "sent": sent, "pending": not sent}
+
+
+def pending_operator_notices(home: Path) -> list[dict[str, Any]]:
+    notices: list[dict[str, Any]] = []
+    for wg in sorted(WG_SPECS):
+        status = operator_notice_status(home, wg)
+        if not status or status["sent"]:
+            continue
+        batch = load_json(home / "state" / wg / "batch.json", {})
+        batch = batch if isinstance(batch, dict) else {}
+        if status.get("batch_fingerprint") and status.get("batch_fingerprint") != batch.get("batch_fingerprint"):
+            continue
+        notices.append(
+            {
+                "working_group": wg,
+                "code": WG_SPECS[wg]["code"],
+                "name": WG_SPECS[wg]["name"],
+                "manifest_hash": status.get("manifest_hash", ""),
+                "chat_id": status.get("chat_id", ""),
+                "recipient": status.get("recipient", ""),
+                "message": status.get("message", ""),
+                "requested_by": status.get("requested_by", ""),
+                "created_at": status.get("created_at", ""),
+            }
+        )
+    return notices
+
+
+def record_operator_message(home: Path, wg: str, message_id: str) -> dict[str, Any]:
+    message_id = message_id.strip()
+    if not message_id:
+        raise ValueError("A Teams message id is required.")
+    notice = operator_notice_status(home, wg)
+    if not notice:
+        raise ValueError(f"No operator notice exists for {wg}.")
+    prior = load_json(operator_receipt_path(home, wg), {})
+    prior = prior if isinstance(prior, dict) else {}
+    if prior.get("message_id") and prior.get("message_id") != message_id:
+        raise ValueError("A different operator notice message is already recorded. Do not send a second notice.")
+    receipt = {
+        "schema_version": 1,
+        "kind": "operator_review_complete",
+        "working_group": wg,
+        "manifest_hash": notice.get("manifest_hash", ""),
+        "message_id": message_id,
+        "chat_id": notice.get("chat_id", ""),
+        "recipient": notice.get("recipient", ""),
+        "sent_at": utc_now(),
+    }
+    write_json_atomic(operator_receipt_path(home, wg), receipt)
+    raw = load_json(operator_notice_path(home, wg), {})
+    raw = raw if isinstance(raw, dict) else {}
+    raw.update({"status": "sent", "message_id": message_id, "sent_at": receipt["sent_at"], "updated_at": utc_now()})
+    write_json_atomic(operator_notice_path(home, wg), raw)
+    if cfp_sync.enabled(home):
+        cfp_sync.publish(home, f"Send {wg} operator notice")
+    return receipt
+
+
+def mark_operator_error(home: Path, wg: str, message: str) -> dict[str, Any]:
+    raw = load_json(operator_notice_path(home, wg), {})
+    if not isinstance(raw, dict) or not raw.get("manifest_hash"):
+        raise ValueError(f"No operator notice exists for {wg}.")
+    raw.update({"status": "error", "last_error": message.strip()[:2000], "updated_at": utc_now()})
+    write_json_atomic(operator_notice_path(home, wg), raw)
+    return raw
+
+
+def notify_operator(home: Path, wg: str, manifest_hash: str) -> bool:
+    """Best-effort wake so the package owner sends the review-complete notice."""
+
+    if watcher_role(home) == "review-only":
+        return False
+    watcher = read_watcher(home)
+    thread_id = str(watcher.get("thread_id", "")).strip()
+    if not thread_id or watcher.get("status") != "active":
+        return False
+    command = str(watcher.get("t3_command", "t3")).strip() or "t3"
+    message = (
+        f"$cfp-working-group-review Watch: the review page staged the {WG_SPECS[wg]['code']} package "
+        f"{manifest_hash[:12]} and queued the review-complete notice. Send it, then continue."
+    )
+    try:
+        completed = subprocess.run(
+            [command, "thread", "send", thread_id, message, "--json"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
+
+
 def watch_state(home: Path, wg: str) -> dict[str, Any]:
     data = load_json(package_dir(home, wg) / "watch.json", {})
     return data if isinstance(data, dict) else {}
@@ -196,7 +309,7 @@ def scan(home: Path, include_claimed: bool = False) -> dict[str, Any]:
     if cfp_sync.enabled(home):
         cfp_sync.pull(home)
     if watcher_role(home) == "review-only":
-        return {"ok": True, "pending": [], "count": 0, "watcher_role": "review-only"}
+        return {"ok": True, "pending": [], "notices": [], "count": 0, "watcher_role": "review-only"}
     packages = []
     for wg in WG_SPECS:
         status = package_status(home, wg)
@@ -205,7 +318,13 @@ def scan(home: Path, include_claimed: bool = False) -> dict[str, Any]:
         if status["claimed"] and not include_claimed:
             continue
         packages.append(status)
-    return {"ok": True, "pending": packages, "count": len(packages), "watcher_role": "package"}
+    return {
+        "ok": True,
+        "pending": packages,
+        "notices": pending_operator_notices(home),
+        "count": len(packages),
+        "watcher_role": "package",
+    }
 
 
 def claim(home: Path, wg: str, watcher_id: str) -> bool:
@@ -326,6 +445,14 @@ def build_parser() -> argparse.ArgumentParser:
     notify_parser = sub.add_parser("notify", help="Wake the watcher thread for an approved package")
     notify_parser.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
     notify_parser.add_argument("--manifest-hash", required=True)
+
+    notice_done_parser = sub.add_parser("notice-done", help="Record a sent review-complete notice to the operator")
+    notice_done_parser.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
+    notice_done_parser.add_argument("--message-id", required=True)
+
+    notice_error_parser = sub.add_parser("notice-error", help="Leave the review-complete notice retryable")
+    notice_error_parser.add_argument("--wg", required=True, choices=sorted(WG_SPECS))
+    notice_error_parser.add_argument("--message", required=True)
     return parser
 
 
@@ -362,6 +489,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "notify":
             print_json({"ok": notify(home, args.wg, args.manifest_hash)})
+            return 0
+        if args.command == "notice-done":
+            print_json(record_operator_message(home, args.wg, args.message_id))
+            return 0
+        if args.command == "notice-error":
+            print_json(mark_operator_error(home, args.wg, args.message))
             return 0
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

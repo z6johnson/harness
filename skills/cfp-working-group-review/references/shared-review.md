@@ -9,6 +9,7 @@ For each prepared batch:
 - the immutable batch record and scores;
 - the review manifest and its hash;
 - one decision file per submission;
+- the new-CSV notice, review-complete notice, and their message receipts;
 - the package request, approval, receipts, and staged Doc HTML.
 
 Each batch lives under `state/<wg>/<batch_fingerprint>/`. The manifest hash and batch fingerprint are the identity of the shared review.
