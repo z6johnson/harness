@@ -1,0 +1,53 @@
+phrase,request_type,intent,notes
+"I'd like to attend",attendance,retain,"Also matches the curly apostrophe form."
+"I would like to attend",attendance,retain,Formal variant.
+"interest in attending",attendance,retain,"Catches 'express interest in attending'."
+"interested in attending",attendance,retain,
+"hope to attend",attendance,retain,
+"planning to attend",attendance,retain,
+"would like to join",attendance,retain,Retain only when the conference context is clear.
+"next steps",attendance,retain,Retain only with an event reference or conference thread.
+"register",attendance,retain,Exclude staff talk about building the registration page.
+"registration",attendance,retain,Exclude logistics planning about the registration vendor.
+"RSVP",attendance,retain,
+"invite me",participation,retain,"Includes 'invite me to participate'."
+"invite me to participate",participation,retain,
+"include me",participation,retain,
+"participate",participation,retain,Exclude working-group membership acceptance.
+"be part of the program",participation,retain,
+"panel",speaker,retain,Retain when the sender is proposing themself; exclude panel lineup planning.
+"short talk",speaker,retain,
+"lightning talk",speaker,retain,
+"submit a talk",speaker,retain,
+"propose a session",speaker,retain,
+"speaker",speaker,retain,Retain when the sender asks to be one.
+"exception",speaker,retain,Retain when it is a request to extend or waive a submission rule.
+"late submission",speaker,retain,
+"deadline",speaker,retain,Retain only when the sender asks for relief from it.
+"interested in contributing",contributor,retain,
+"contribute",contributor,retain,Exclude thanks-for-contributing replies.
+"happy to help with the program",contributor,retain,
+"appreciate the opportunity to attend",attendance,retain,
+"would appreciate the opportunity",attendance,retain,
+"express my interest in attending",attendance,retain,"Covers 'I am writing to express my interest in attending' and 'I am emailing to express my interest in attending'."
+"would be delighted to attend",attendance,retain,Polite form seen from UCOP staff and external clinicians.
+"would value the chance to attend",attendance,retain,"Also 'I would value the opportunity to attend'."
+"would like to express my interest in attending",attendance,retain,
+"interested in registering",attendance,retain,
+"what is needed to be able to attend",attendance,retain,Question form of an attendance ask.
+"registration link",attendance,retain,Retain when the sender asks for it for themselves.
+"let us know if we can be invited",attendance,retain,"Group variant of 'invite me'; count the sender, not unnamed colleagues."
+"please invite me",participation,retain,
+"invite me to participate",participation,retain,
+"would welcome the opportunity to participate",participation,retain,
+"would be interested in contributing",contributor,retain,
+"would welcome the opportunity to participate and contribute",contributor,retain,
+"excited to present",speaker,retain,"Also 'I'd be excited to present'."
+"invitation list",,exclude,Invitee recommendations are not requests.
+"save the date",,exclude,General promotion.
+"call for proposals",,exclude,"Outreach, not a personal ask."
+"call for presentations",,exclude,"Outreach, not a personal ask."
+"working group",,exclude,Membership and governance.
+"logistics",,exclude,Event operations.
+"hackathon",,exclude,Outside the five-event series.
+"town hall",,exclude,Outside the five-event series.
